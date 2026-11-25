@@ -1,0 +1,12 @@
+# access <id> <name> <vlan>
+access 1 tenant-a 10
+access 2 tenant-b 10
+access 4 tenant-c 20
+# trunk <id> <name> <allowed comma list> <native or ->
+trunk 3 uplink 10,20 -
+capture-all 1 1
+# Ethernet broadcast from 02:00:00:00:00:01 with EtherType 0x88b5.
+frame 1 ffffffffffff02000000000188b56669626572736c696365
+block 2 1
+frame 1 ffffffffffff02000000000188b561667465722d626c6f636b
+

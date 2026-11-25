@@ -1,0 +1,18 @@
+[package]
+name = "fiberslice"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "fiberslice"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fiberslice"
+path = "src/bin/fiberslice.rs"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
