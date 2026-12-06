@@ -1,3 +1,4 @@
+use crate::aggregation::{GroupId, LearnLocation};
 use crate::codec::{MacAddr, VlanId};
 use crate::ports::PortId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +53,7 @@ pub enum EntryState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FdbEntry {
     pub key: FdbKey,
-    pub port: PortId,
+    pub location: LearnLocation,
     pub kind: EntryKind,
     pub state: EntryState,
     pub first_seen: u64,
@@ -132,8 +133,8 @@ pub enum LearnDisposition {
 pub struct LearnReceipt {
     pub key: Option<FdbKey>,
     pub disposition: LearnDisposition,
-    pub previous_port: Option<PortId>,
-    pub current_port: Option<PortId>,
+    pub previous_location: Option<LearnLocation>,
+    pub current_location: Option<LearnLocation>,
     pub revision: u64,
 }
 
@@ -158,7 +159,7 @@ pub struct ForwardingDatabase {
     policy: LearningPolicy,
     revision: u64,
     entries: BTreeMap<FdbKey, FdbEntry>,
-    by_port: BTreeMap<PortId, BTreeSet<FdbKey>>,
+    by_location: BTreeMap<LearnLocation, BTreeSet<FdbKey>>,
 }
 
 impl ForwardingDatabase {
@@ -168,7 +169,7 @@ impl ForwardingDatabase {
             policy,
             revision: 0,
             entries: BTreeMap::new(),
-            by_port: BTreeMap::new(),
+            by_location: BTreeMap::new(),
         })
     }
 
@@ -194,7 +195,7 @@ impl ForwardingDatabase {
     pub fn install_static(
         &mut self,
         key: FdbKey,
-        port: PortId,
+        location: LearnLocation,
         now: u64,
         topology_epoch: u64,
     ) -> Result<LearnReceipt, FdbError> {
@@ -202,20 +203,20 @@ impl ForwardingDatabase {
             return Err(FdbError::InvalidSource(key.mac));
         }
         if let Some(existing) = self.entries.get(&key) {
-            let existing_port = existing.port;
-            if existing.kind == EntryKind::Static && existing_port != port {
+            let existing_location = existing.location;
+            if existing.kind == EntryKind::Static && existing_location != location {
                 return Err(FdbError::StaticConflict {
                     key,
-                    existing: existing_port,
-                    offered: port,
+                    existing: existing_location,
+                    offered: location,
                 });
             }
-            self.remove_index(existing_port, key);
+            self.remove_index(existing_location, key);
         }
         self.revision = self.revision.saturating_add(1);
         let entry = FdbEntry {
             key,
-            port,
+            location,
             kind: EntryKind::Static,
             state: EntryState::Active,
             first_seen: now,
@@ -225,8 +226,8 @@ impl ForwardingDatabase {
             revision: self.revision,
             topology_epoch,
         };
-        let previous = self.entries.insert(key, entry).map(|old| old.port);
-        self.by_port.entry(port).or_default().insert(key);
+        let previous = self.entries.insert(key, entry).map(|old| old.location);
+        self.by_location.entry(location).or_default().insert(key);
         Ok(LearnReceipt {
             key: Some(key),
             disposition: if previous.is_some() {
@@ -234,8 +235,8 @@ impl ForwardingDatabase {
             } else {
                 LearnDisposition::Inserted
             },
-            previous_port: previous,
-            current_port: Some(port),
+            previous_location: previous,
+            current_location: Some(location),
             revision: self.revision,
         })
     }
@@ -244,7 +245,7 @@ impl ForwardingDatabase {
         &mut self,
         vlan: VlanId,
         source: MacAddr,
-        port: PortId,
+        location: LearnLocation,
         now: u64,
         topology_epoch: u64,
     ) -> Result<LearnReceipt, FdbError> {
@@ -252,30 +253,30 @@ impl ForwardingDatabase {
             return Ok(LearnReceipt {
                 key: None,
                 disposition: LearnDisposition::IgnoredSource,
-                previous_port: None,
-                current_port: None,
+                previous_location: None,
+                current_location: None,
                 revision: self.revision,
             });
         }
         let key = FdbKey::new(vlan, source);
         if let Some(existing) = self.entries.get(&key).cloned() {
             if existing.kind == EntryKind::Static {
-                if existing.port == port {
+                if existing.location == location {
                     return Ok(LearnReceipt {
                         key: Some(key),
                         disposition: LearnDisposition::Refreshed,
-                        previous_port: Some(port),
-                        current_port: Some(port),
+                        previous_location: Some(location),
+                        current_location: Some(location),
                         revision: self.revision,
                     });
                 }
                 return Err(FdbError::StaticConflict {
                     key,
-                    existing: existing.port,
-                    offered: port,
+                    existing: existing.location,
+                    offered: location,
                 });
             }
-            if existing.port == port {
+            if existing.location == location {
                 self.revision = self.revision.saturating_add(1);
                 let entry = self.entries.get_mut(&key).expect("cloned existing");
                 entry.last_seen = now;
@@ -293,8 +294,8 @@ impl ForwardingDatabase {
                     } else {
                         LearnDisposition::HeldDown
                     },
-                    previous_port: Some(port),
-                    current_port: Some(port),
+                    previous_location: Some(location),
+                    current_location: Some(location),
                     revision: self.revision,
                 });
             }
@@ -305,7 +306,7 @@ impl ForwardingDatabase {
             } else {
                 1
             };
-            self.remove_index(existing.port, key);
+            self.remove_index(existing.location, key);
             self.revision = self.revision.saturating_add(1);
             let state = if moves >= self.policy.move_limit {
                 EntryState::HeldDown {
@@ -316,7 +317,7 @@ impl ForwardingDatabase {
             };
             let entry = FdbEntry {
                 key,
-                port,
+                location,
                 kind: EntryKind::Dynamic,
                 state,
                 first_seen: existing.first_seen,
@@ -327,7 +328,7 @@ impl ForwardingDatabase {
                 topology_epoch,
             };
             self.entries.insert(key, entry);
-            self.by_port.entry(port).or_default().insert(key);
+            self.by_location.entry(location).or_default().insert(key);
             return Ok(LearnReceipt {
                 key: Some(key),
                 disposition: if matches!(state, EntryState::Active) {
@@ -335,15 +336,15 @@ impl ForwardingDatabase {
                 } else {
                     LearnDisposition::HeldDown
                 },
-                previous_port: Some(existing.port),
-                current_port: Some(port),
+                previous_location: Some(existing.location),
+                current_location: Some(location),
                 revision: self.revision,
             });
         }
         self.revision = self.revision.saturating_add(1);
         let entry = FdbEntry {
             key,
-            port,
+            location,
             kind: EntryKind::Dynamic,
             state: EntryState::Active,
             first_seen: now,
@@ -354,12 +355,12 @@ impl ForwardingDatabase {
             topology_epoch,
         };
         self.entries.insert(key, entry);
-        self.by_port.entry(port).or_default().insert(key);
+        self.by_location.entry(location).or_default().insert(key);
         Ok(LearnReceipt {
             key: Some(key),
             disposition: LearnDisposition::Inserted,
-            previous_port: None,
-            current_port: Some(port),
+            previous_location: None,
+            current_location: Some(location),
             revision: self.revision,
         })
     }
@@ -389,7 +390,7 @@ impl ForwardingDatabase {
                 && entry.expires_at.is_some_and(|expires| now >= expires)
             {
                 self.entries.remove(&key);
-                self.remove_index(entry.port, key);
+                self.remove_index(entry.location, key);
                 removed.push(key);
                 continue;
             }
@@ -411,10 +412,14 @@ impl ForwardingDatabase {
         }
     }
 
-    pub fn invalidate_port(&mut self, port: PortId, dynamic_only: bool) -> Vec<FdbKey> {
+    pub fn invalidate_location(
+        &mut self,
+        location: LearnLocation,
+        dynamic_only: bool,
+    ) -> Vec<FdbKey> {
         let keys: Vec<FdbKey> = self
-            .by_port
-            .get(&port)
+            .by_location
+            .get(&location)
             .into_iter()
             .flatten()
             .copied()
@@ -427,7 +432,7 @@ impl ForwardingDatabase {
                 .is_some_and(|entry| !dynamic_only || entry.kind == EntryKind::Dynamic);
             if should_remove {
                 self.entries.remove(&key);
-                self.remove_index(port, key);
+                self.remove_index(location, key);
                 removed.push(key);
             }
         }
@@ -437,15 +442,15 @@ impl ForwardingDatabase {
         removed
     }
 
-    fn remove_index(&mut self, port: PortId, key: FdbKey) {
-        let empty = if let Some(keys) = self.by_port.get_mut(&port) {
+    fn remove_index(&mut self, location: LearnLocation, key: FdbKey) {
+        let empty = if let Some(keys) = self.by_location.get_mut(&location) {
             keys.remove(&key);
             keys.is_empty()
         } else {
             false
         };
         if empty {
-            self.by_port.remove(&port);
+            self.by_location.remove(&location);
         }
     }
 
@@ -462,10 +467,10 @@ impl ForwardingDatabase {
                 EntryState::HeldDown { until } => until.saturating_sub(now).to_string(),
             };
             output.push_str(&format!(
-                "entry vlan={} mac={} port={} kind={} age={} ttl={} moves={} hold={} topo={}\n",
+                "entry vlan={} mac={} location={} kind={} age={} ttl={} moves={} hold={} topo={}\n",
                 entry.key.vlan,
                 entry.key.mac,
-                entry.port,
+                entry.location,
                 entry.kind,
                 now.saturating_sub(entry.first_seen),
                 ttl,
@@ -502,8 +507,7 @@ impl ForwardingDatabase {
                 .map_err(|error: crate::codec::CodecError| {
                     FdbError::InvalidSnapshot(error.to_string())
                 })?;
-            let port = PortId::new(number(&fields, "port")?)
-                .map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?;
+            let location = parse_location(&fields)?;
             let kind: EntryKind = fields
                 .get("kind")
                 .ok_or_else(|| FdbError::InvalidSnapshot("missing kind".into()))?
@@ -517,7 +521,7 @@ impl ForwardingDatabase {
             let key = FdbKey::new(vlan, mac);
             let entry = FdbEntry {
                 key,
-                port,
+                location,
                 kind,
                 state: hold
                     .filter(|left| *left > 0)
@@ -533,9 +537,39 @@ impl ForwardingDatabase {
                 topology_epoch: number(&fields, "topo")?,
             };
             db.entries.insert(key, entry);
-            db.by_port.entry(port).or_default().insert(key);
+            db.by_location.entry(location).or_default().insert(key);
         }
         Ok(db)
+    }
+}
+
+fn parse_location(
+    fields: &BTreeMap<String, String>,
+) -> Result<LearnLocation, FdbError> {
+    if let Some(value) = fields.get("location") {
+        let (kind, number) = value
+            .split_once(':')
+            .ok_or_else(|| FdbError::InvalidSnapshot(format!("invalid location {value}")))?;
+        let id = number
+            .parse()
+            .map_err(|_| FdbError::InvalidSnapshot(format!("invalid location {value}")))?;
+        match kind {
+            "port" => Ok(LearnLocation::Port(
+                PortId::new(id).map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?,
+            )),
+            "group" => Ok(LearnLocation::Group(
+                GroupId::new(id).map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?,
+            )),
+            other => Err(FdbError::InvalidSnapshot(format!(
+                "unknown location kind {other}"
+            ))),
+        }
+    } else {
+        // Backward compatibility with v1 snapshots that recorded `port=N`.
+        let id = number(fields, "port")?;
+        Ok(LearnLocation::Port(
+            PortId::new(id).map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?,
+        ))
     }
 }
 
@@ -582,8 +616,8 @@ pub enum FdbError {
     InvalidSource(MacAddr),
     StaticConflict {
         key: FdbKey,
-        existing: PortId,
-        offered: PortId,
+        existing: LearnLocation,
+        offered: LearnLocation,
     },
     InvalidSnapshot(String),
 }
@@ -598,7 +632,7 @@ impl Display for FdbError {
                 offered,
             } => write!(
                 f,
-                "static {} on VLAN {} belongs to port {}, not {}",
+                "static {} on VLAN {} belongs to {}, not {}",
                 key.mac, key.vlan, existing, offered
             ),
             Self::InvalidSnapshot(message) => write!(f, "invalid FDB v1 snapshot: {message}"),
@@ -623,14 +657,64 @@ mod tests {
     #[test]
     fn same_mac_is_independent_per_vlan() {
         let mut db = ForwardingDatabase::new(LearningPolicy::default()).unwrap();
-        db.learn(vlan(10), mac(1), port(1), 1, 1).unwrap();
-        db.learn(vlan(20), mac(1), port(2), 1, 1).unwrap();
+        db.learn(
+            vlan(10),
+            mac(1),
+            LearnLocation::Port(port(1)),
+            1,
+            1,
+        )
+        .unwrap();
+        db.learn(
+            vlan(20),
+            mac(1),
+            LearnLocation::Port(port(2)),
+            1,
+            1,
+        )
+        .unwrap();
         assert!(
-            matches!(db.lookup(vlan(10), mac(1), 2), LookupDisposition::Hit(e) if e.port == port(1))
+            matches!(db.lookup(vlan(10), mac(1), 2), LookupDisposition::Hit(e) if e.location == LearnLocation::Port(port(1)))
         );
         assert!(
-            matches!(db.lookup(vlan(20), mac(1), 2), LookupDisposition::Hit(e) if e.port == port(2))
+            matches!(db.lookup(vlan(20), mac(1), 2), LookupDisposition::Hit(e) if e.location == LearnLocation::Port(port(2)))
         );
+    }
+
+    #[test]
+    fn movement_between_group_members_is_a_refresh_not_a_move() {
+        let group = GroupId::new(7).unwrap();
+        let mut db = ForwardingDatabase::new(LearningPolicy::default()).unwrap();
+        let first = db
+            .learn(
+                vlan(10),
+                mac(1),
+                LearnLocation::Group(group),
+                1,
+                1,
+            )
+            .unwrap();
+        assert_eq!(first.disposition, LearnDisposition::Inserted);
+        let second = db
+            .learn(
+                vlan(10),
+                mac(1),
+                LearnLocation::Group(group),
+                2,
+                1,
+            )
+            .unwrap();
+        assert_eq!(second.disposition, LearnDisposition::Refreshed);
+        assert_eq!(
+            second.current_location,
+            Some(LearnLocation::Group(group))
+        );
+        let entry = match db.lookup(vlan(10), mac(1), 3) {
+            LookupDisposition::Hit(entry) => entry,
+            other => panic!("expected hit, got {other:?}"),
+        };
+        assert_eq!(entry.move_count, 0);
+        assert_eq!(entry.location, LearnLocation::Group(group));
     }
 
     #[test]
@@ -640,9 +724,31 @@ mod tests {
             ..LearningPolicy::default()
         };
         let mut db = ForwardingDatabase::new(policy).unwrap();
-        db.learn(vlan(10), mac(1), port(1), 1, 1).unwrap();
-        db.learn(vlan(10), mac(1), port(2), 2, 1).unwrap();
-        let receipt = db.learn(vlan(10), mac(1), port(1), 3, 1).unwrap();
+        db.learn(
+            vlan(10),
+            mac(1),
+            LearnLocation::Port(port(1)),
+            1,
+            1,
+        )
+        .unwrap();
+        db.learn(
+            vlan(10),
+            mac(1),
+            LearnLocation::Port(port(2)),
+            2,
+            1,
+        )
+        .unwrap();
+        let receipt = db
+            .learn(
+                vlan(10),
+                mac(1),
+                LearnLocation::Port(port(1)),
+                3,
+                1,
+            )
+            .unwrap();
         assert_eq!(receipt.disposition, LearnDisposition::HeldDown);
         assert!(matches!(
             db.lookup(vlan(10), mac(1), 4),
@@ -657,7 +763,14 @@ mod tests {
             ..LearningPolicy::default()
         })
         .unwrap();
-        db.learn(vlan(10), mac(1), port(1), 100, 7).unwrap();
+        db.learn(
+            vlan(10),
+            mac(1),
+            LearnLocation::Group(GroupId::new(4).unwrap()),
+            100,
+            7,
+        )
+        .unwrap();
         let snapshot = db.snapshot_v1(105);
         let restored = ForwardingDatabase::restore_v1(&snapshot, 1_000, 10).unwrap();
         assert!(matches!(
@@ -668,5 +781,9 @@ mod tests {
             restored.lookup(vlan(10), mac(1), 1_005),
             LookupDisposition::Expired(_)
         ));
+        assert_eq!(
+            restored.get(FdbKey::new(vlan(10), mac(1))).unwrap().location,
+            LearnLocation::Group(GroupId::new(4).unwrap())
+        );
     }
 }

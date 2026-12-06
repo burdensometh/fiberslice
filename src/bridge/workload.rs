@@ -1,4 +1,5 @@
 use super::BridgeError;
+use crate::aggregation::{AggregationTable, LearnLocation};
 use crate::codec::{EthernetFrame, MacAddr, VlanId};
 use crate::fdb::{ForwardingDatabase, LearningPolicy};
 use crate::forward::{reference_egress, Planner};
@@ -77,6 +78,7 @@ pub fn run_workload(config: WorkloadConfig) -> Result<WorkloadReport, BridgeErro
             .map_err(BridgeError::Port)?;
         topology.ensure_forwarding(id);
     }
+    let aggregation = AggregationTable::new();
     let mut fdb = ForwardingDatabase::new(LearningPolicy {
         aging_ticks: u64::MAX / 4,
         ..LearningPolicy::default()
@@ -89,7 +91,7 @@ pub fn run_workload(config: WorkloadConfig) -> Result<WorkloadReport, BridgeErro
         let member_slot = (n / vlans.len()) % member_count;
         let port_index = vlan_index + 1 + member_slot * vlans.len();
         let id = PortId::new(port_index as u16).map_err(BridgeError::Port)?;
-        fdb.learn(vlan, mac_for(n), id, 1, 0)
+        fdb.learn(vlan, mac_for(n), LearnLocation::Port(id), 1, 0)
             .map_err(BridgeError::Fdb)?;
     }
     let setup = setup_started.elapsed();
@@ -126,10 +128,25 @@ pub fn run_workload(config: WorkloadConfig) -> Result<WorkloadReport, BridgeErro
             .classify_ingress(ingress, frame)
             .map_err(BridgeError::Port)?;
         let plan = planner
-            .plan(&classified, &ports, &fdb, &topology, 2)
+            .plan(
+                &classified,
+                &ports,
+                &fdb,
+                &topology,
+                &aggregation,
+                2,
+            )
             .map_err(BridgeError::Forward)?;
         let materialized = planner
-            .materialize(&plan, &classified, &ports, &topology, &fdb, false)
+            .materialize(
+                &plan,
+                &classified,
+                &ports,
+                &topology,
+                &fdb,
+                &aggregation,
+                false,
+            )
             .map_err(BridgeError::Forward)?;
         if materialized.outputs.len() != 1 {
             return Err(BridgeError::Scenario(format!(
@@ -178,11 +195,12 @@ fn verify_reference() -> Result<usize, BridgeError> {
         topology.ensure_forwarding(id);
     }
     let mut fdb = ForwardingDatabase::new(LearningPolicy::default()).map_err(BridgeError::Fdb)?;
+    let aggregation = AggregationTable::new();
     let known = mac_for(42);
     fdb.learn(
         vlan,
         known,
-        PortId::new(7).map_err(BridgeError::Port)?,
+        LearnLocation::Port(PortId::new(7).map_err(BridgeError::Port)?),
         1,
         0,
     )
@@ -196,10 +214,24 @@ fn verify_reference() -> Result<usize, BridgeError> {
             .classify_ingress(PortId::new(1).map_err(BridgeError::Port)?, frame)
             .map_err(BridgeError::Port)?;
         let plan = planner
-            .plan(&classified, &ports, &fdb, &topology, 2)
+            .plan(
+                &classified,
+                &ports,
+                &fdb,
+                &topology,
+                &aggregation,
+                2,
+            )
             .map_err(BridgeError::Forward)?;
-        let reference = reference_egress(&classified, &ports, &fdb, &topology, 2)
-            .map_err(BridgeError::Forward)?;
+        let reference = reference_egress(
+            &classified,
+            &ports,
+            &fdb,
+            &topology,
+            &aggregation,
+            2,
+        )
+        .map_err(BridgeError::Forward)?;
         if plan
             .egress
             .iter()

@@ -1,4 +1,5 @@
 use super::{Bridge, BridgeError};
+use crate::aggregation::GroupId;
 use crate::capture::{CaptureRule, PointFilter};
 use crate::codec::{hex_decode, VlanId};
 use crate::ports::{PortConfig, PortId};
@@ -16,6 +17,13 @@ pub enum ScenarioEvent {
         name: String,
         allowed: Vec<VlanId>,
         native: Option<VlanId>,
+    },
+    Group {
+        group: GroupId,
+        members: Vec<PortId>,
+    },
+    Ungroup {
+        group: GroupId,
     },
     CaptureAll {
         rule: u64,
@@ -72,6 +80,12 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
                 bridge.apply_port(
                     PortConfig::trunk(port, name, allowed, native).map_err(BridgeError::Port)?,
                 )?;
+            }
+            ScenarioEvent::Group { group, members } => {
+                bridge.configure_aggregation(group, members)?;
+            }
+            ScenarioEvent::Ungroup { group } => {
+                bridge.remove_aggregation(group)?;
             }
             ScenarioEvent::CaptureAll { rule, sample_every } => {
                 bridge.replace_capture_rules(vec![CaptureRule {
@@ -147,6 +161,11 @@ fn parse_event(line: &str) -> Result<ScenarioEvent, String> {
                 native,
             })
         }
+        ["group", id, members] => Ok(ScenarioEvent::Group {
+            group: group(id)?,
+            members: members.split(',').map(port).collect::<Result<Vec<_>, _>>()?,
+        }),
+        ["ungroup", id] => Ok(ScenarioEvent::Ungroup { group: group(id)? }),
         ["capture-all", id, every] => Ok(ScenarioEvent::CaptureAll {
             rule: number(id, "rule")?,
             sample_every: number(every, "sample")?,
@@ -177,6 +196,9 @@ fn number<T: std::str::FromStr>(v: &str, name: &str) -> Result<T, String> {
 }
 fn port(v: &str) -> Result<PortId, String> {
     PortId::new(number(v, "port")?).map_err(|e| e.to_string())
+}
+fn group(v: &str) -> Result<GroupId, String> {
+    GroupId::new(number(v, "group")?).map_err(|e| e.to_string())
 }
 fn vlan(v: &str) -> Result<VlanId, String> {
     VlanId::new(number(v, "vlan")?).map_err(|e| e.to_string())

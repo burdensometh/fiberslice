@@ -1,3 +1,4 @@
+use crate::aggregation::GroupId;
 use crate::codec::{hex_encode, VlanId};
 use crate::ports::PortId;
 use std::collections::VecDeque;
@@ -52,6 +53,9 @@ pub struct Observation<'a> {
     pub decision_id: u64,
     pub point: ObservationPoint,
     pub port: PortId,
+    /// Logical aggregation group the observed port belongs to, if any. The
+    /// physical port is always recorded alongside the group identity.
+    pub group: Option<GroupId>,
     pub vlan: VlanId,
     pub tick: u64,
     pub tagged: bool,
@@ -65,6 +69,7 @@ pub struct CaptureRecord {
     pub decision_id: u64,
     pub point: ObservationPoint,
     pub port: PortId,
+    pub group: Option<GroupId>,
     pub vlan: VlanId,
     pub tick: u64,
     pub tagged: bool,
@@ -197,6 +202,7 @@ impl Recorder {
                 decision_id: observation.decision_id,
                 point: observation.point,
                 port: observation.port,
+                group: observation.group,
                 vlan: observation.vlan,
                 tick: observation.tick,
                 tagged: observation.tagged,
@@ -300,6 +306,7 @@ mod tests {
             decision_id: 1,
             point: ObservationPoint::Ingress,
             port: p(1),
+            group: None,
             vlan: v(10),
             tick: 1,
             tagged: false,
@@ -326,6 +333,7 @@ mod tests {
                 decision_id: 1,
                 point: ObservationPoint::Ingress,
                 port: p(1),
+                group: None,
                 vlan: v(10),
                 tick: 1,
                 tagged: false,

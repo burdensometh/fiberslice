@@ -138,8 +138,13 @@ fn demo(loopback: bool) -> Result<(), BridgeError> {
         receipt.learn.disposition
     );
     for output in &receipt.outputs {
+        let group = match output.group {
+            Some(group) => format!("group={group} "),
+            None => String::new(),
+        };
         println!(
-            "port={} tagged={} bytes={}",
+            "{}port={} tagged={} bytes={}",
+            group,
             output.port,
             output.frame.tag.is_some(),
             hex_encode(&output.bytes)

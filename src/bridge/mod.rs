@@ -6,6 +6,9 @@ pub use loopback::{deliver_over_loopback, LoopbackDelivery};
 pub use scenario::{run_scenario, ScenarioEvent, ScenarioReport};
 pub use workload::{run_workload, WorkloadConfig, WorkloadReport};
 
+use crate::aggregation::{
+    AggregationCommit, AggregationError, AggregationTable, GroupId, LearnLocation,
+};
 use crate::capture::{
     CaptureError, CaptureRule, Observation, ObservationPoint, ObserveResult, Recorder,
 };
@@ -43,12 +46,13 @@ pub struct ForwardReceipt {
     pub tick: u64,
     pub decision_id: u64,
     pub ingress: PortId,
+    pub ingress_group: Option<GroupId>,
     pub vlan: VlanId,
     pub learn: LearnReceipt,
     pub plan: ForwardPlan,
     pub outputs: Vec<WireEgress>,
     pub ingress_capture: ObserveResult,
-    pub egress_captures: Vec<(PortId, ObserveResult)>,
+    pub egress_captures: Vec<(PortId, Option<GroupId>, ObserveResult)>,
     pub encoded_bytes: usize,
 }
 
@@ -59,6 +63,7 @@ pub struct Bridge {
     ports: PortTable,
     fdb: ForwardingDatabase,
     topology: Topology,
+    aggregation: AggregationTable,
     capture: Recorder,
     planner: Planner,
     last_receipt: Option<ForwardReceipt>,
@@ -75,6 +80,7 @@ impl Bridge {
             ports: PortTable::new(),
             fdb,
             topology: Topology::new(),
+            aggregation: AggregationTable::new(),
             capture,
             planner: Planner::new(),
             last_receipt: None,
@@ -91,6 +97,9 @@ impl Bridge {
     }
     pub fn topology(&self) -> &Topology {
         &self.topology
+    }
+    pub fn aggregation(&self) -> &AggregationTable {
+        &self.aggregation
     }
     pub fn capture(&self) -> &Recorder {
         &self.capture
@@ -109,6 +118,18 @@ impl Bridge {
     }
     pub fn apply_port(&mut self, config: PortConfig) -> Result<u64, BridgeError> {
         let id = config.id;
+        if self.aggregation.is_group_member(id) {
+            return Err(BridgeError::Aggregation(
+                AggregationError::MemberAlreadyOwned {
+                    port: id,
+                    owner: self
+                        .aggregation
+                        .active_group_of(id)
+                        .or_else(|| self.aggregation.staged_group_of(id))
+                        .expect("group member"),
+                },
+            ));
+        }
         let changed = self
             .ports
             .get(id)
@@ -116,7 +137,8 @@ impl Bridge {
         let generation = self.ports.apply(config).map_err(BridgeError::Port)?;
         self.topology.ensure_forwarding(id);
         if changed {
-            self.fdb.invalidate_port(id, true);
+            self.fdb
+                .invalidate_location(LearnLocation::Port(id), true);
         }
         Ok(generation)
     }
@@ -125,11 +147,24 @@ impl Bridge {
         id: PortId,
         expected_revision: u64,
     ) -> Result<PortConfig, BridgeError> {
+        if self.aggregation.is_group_member(id) {
+            return Err(BridgeError::Aggregation(
+                AggregationError::MemberAlreadyOwned {
+                    port: id,
+                    owner: self
+                        .aggregation
+                        .active_group_of(id)
+                        .or_else(|| self.aggregation.staged_group_of(id))
+                        .expect("group member"),
+                },
+            ));
+        }
         let removed = self
             .ports
             .remove(id, expected_revision)
             .map_err(BridgeError::Port)?;
-        self.fdb.invalidate_port(id, false);
+        self.fdb
+            .invalidate_location(LearnLocation::Port(id), false);
         let epoch = self.topology.applied_epoch().saturating_add(1).max(1);
         let _ = self.topology.apply(TopologyEvent {
             port: id,
@@ -145,15 +180,61 @@ impl Bridge {
         let will_block = event.state != PortState::Forwarding
             || !matches!(event.role, PortRole::Root | PortRole::Designated);
         let receipt = self.topology.apply(event).map_err(BridgeError::Topology)?;
-        if will_block {
-            self.fdb.invalidate_port(port, true);
+        // A physical member of a group does not invalidate group-learned state
+        // and cannot change forwarding until the next stable commit.
+        if will_block && self.aggregation.active_group_of(port).is_none() {
+            self.fdb
+                .invalidate_location(LearnLocation::Port(port), true);
         }
         Ok(receipt)
     }
     pub fn mark_topology_stable(&mut self, epoch: u64) -> Result<u64, BridgeError> {
-        self.topology
+        let stable = self
+            .topology
             .mark_stable(epoch)
-            .map_err(BridgeError::Topology)
+            .map_err(BridgeError::Topology)?;
+        let AggregationCommit { changed, deleted } =
+            self.aggregation
+                .commit_stable(stable, |port| self.topology.allows_forward(port));
+        for group in deleted {
+            self.fdb
+                .invalidate_location(LearnLocation::Group(group), false);
+        }
+        for group in changed {
+            // Membership committed without a member to carry traffic: drop
+            // dynamic records so flooding resumes when the group recovers.
+            if self.aggregation.healthy_members(group).is_empty() {
+                self.fdb
+                    .invalidate_location(LearnLocation::Group(group), true);
+            }
+        }
+        Ok(stable)
+    }
+
+    /// Stage an aggregation group. Membership changes only take effect after an
+    /// equal-or-newer topology epoch is marked stable.
+    pub fn configure_aggregation(
+        &mut self,
+        group: GroupId,
+        members: impl IntoIterator<Item = PortId>,
+    ) -> Result<u64, BridgeError> {
+        let members: Vec<PortId> = members.into_iter().collect();
+        for member in &members {
+            if self.ports.get(*member).is_none() {
+                return Err(BridgeError::Port(PortError::UnknownPort(*member)));
+            }
+        }
+        let epoch = self.topology.applied_epoch().max(1);
+        self.aggregation
+            .stage(group, members, epoch)
+            .map_err(BridgeError::Aggregation)
+    }
+
+    pub fn remove_aggregation(&mut self, group: GroupId) -> Result<u64, BridgeError> {
+        let epoch = self.topology.applied_epoch().max(1);
+        self.aggregation
+            .stage_remove(group, epoch)
+            .map_err(BridgeError::Aggregation)
     }
 
     pub fn process(
@@ -171,12 +252,19 @@ impl Bridge {
         if !self.topology.allows_learning(ingress) {
             return Err(BridgeError::LearningBlocked(ingress));
         }
+        // A source learned on any physical member is anchored to the logical
+        // group, so member-to-member source movement never counts as a drift.
+        let ingress_group = self.aggregation.active_group_of(ingress);
+        let learn_location = match ingress_group {
+            Some(group) => LearnLocation::Group(group),
+            None => LearnLocation::Port(ingress),
+        };
         let learn = self
             .fdb
             .learn(
                 classified.vlan,
                 classified.frame.source,
-                ingress,
+                learn_location,
                 self.tick,
                 self.topology.applied_epoch(),
             )
@@ -188,6 +276,7 @@ impl Bridge {
                 &self.ports,
                 &self.fdb,
                 &self.topology,
+                &self.aggregation,
                 self.tick,
             )
             .map_err(BridgeError::Forward)?;
@@ -195,6 +284,7 @@ impl Bridge {
             decision_id: plan.decision_id,
             point: ObservationPoint::Ingress,
             port: ingress,
+            group: ingress_group,
             vlan: classified.vlan,
             tick: self.tick,
             tagged: ingress_tagged,
@@ -212,6 +302,7 @@ impl Bridge {
                 &self.ports,
                 &self.topology,
                 &self.fdb,
+                &self.aggregation,
                 self.config.pad_to_minimum,
             )
             .map_err(BridgeError::Forward)?;
@@ -221,17 +312,19 @@ impl Bridge {
                 decision_id: plan.decision_id,
                 point: ObservationPoint::Egress,
                 port: output.port,
+                group: output.group,
                 vlan: classified.vlan,
                 tick: self.tick,
                 tagged: output.frame.tag.is_some(),
                 bytes: &output.bytes,
             });
-            egress_captures.push((output.port, result));
+            egress_captures.push((output.port, output.group, result));
         }
         let receipt = ForwardReceipt {
             tick: self.tick,
             decision_id: plan.decision_id,
             ingress,
+            ingress_group,
             vlan: classified.vlan,
             learn,
             plan,
@@ -265,6 +358,8 @@ impl Bridge {
         out.push_str(&self.fdb.snapshot_v1(self.tick));
         out.push_str("[topology]\n");
         out.push_str(&self.topology.snapshot_v1());
+        out.push_str("[aggregation]\n");
+        out.push_str(&self.aggregation.snapshot_v1());
         out.push_str("[capture]\n");
         out.push_str(&self.capture.snapshot_cursor_v1());
         out.push_str("[end]\n");
@@ -300,6 +395,10 @@ impl Bridge {
             .get("topology")
             .ok_or_else(|| BridgeError::InvalidSnapshot("missing topology".into()))?;
         bridge.topology = Topology::restore_v1(topology).map_err(BridgeError::Topology)?;
+        if let Some(aggregation) = sections.get("aggregation") {
+            bridge.aggregation =
+                AggregationTable::restore_v1(aggregation).map_err(BridgeError::Aggregation)?;
+        }
         let capture = sections
             .get("capture")
             .ok_or_else(|| BridgeError::InvalidSnapshot("missing capture".into()))?;
@@ -440,6 +539,7 @@ pub enum BridgeError {
     Topology(TopologyError),
     Forward(ForwardError),
     Capture(CaptureError),
+    Aggregation(AggregationError),
     LearningBlocked(PortId),
     InvalidSnapshot(String),
     Scenario(String),
@@ -454,6 +554,7 @@ impl Display for BridgeError {
             Self::Topology(e) => e.fmt(f),
             Self::Forward(e) => e.fmt(f),
             Self::Capture(e) => e.fmt(f),
+            Self::Aggregation(e) => e.fmt(f),
             Self::LearningBlocked(p) => write!(f, "learning is blocked on ingress port {p}"),
             Self::InvalidSnapshot(m) => write!(f, "invalid bridge v1 snapshot: {m}"),
             Self::Scenario(m) => write!(f, "scenario failed: {m}"),
@@ -527,7 +628,15 @@ mod tests {
         .unwrap()
         .encode(false)
         .unwrap();
-        b.fdb.learn(v(10), mac(2), p(2), 1, 0).unwrap();
+        b.fdb
+            .learn(
+                v(10),
+                mac(2),
+                LearnLocation::Port(p(2)),
+                1,
+                0,
+            )
+            .unwrap();
         let r = b.process(p(3), &bytes).unwrap();
         assert_eq!(r.outputs.len(), 1);
         assert!(r.outputs[0].frame.tag.is_none());

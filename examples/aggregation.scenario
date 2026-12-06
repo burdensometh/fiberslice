@@ -1,0 +1,25 @@
+# Aggregation group scenario.
+# access <id> <name> <vlan>
+access 1 edge 10
+# Three physical uplinks on the same bridge domain form one logical egress.
+access 2 uplink-a 10
+access 3 uplink-b 10
+access 4 uplink-c 10
+# Bring each member through an explicit topology epoch.
+forward 2 1
+forward 3 2
+forward 4 3
+# group <id> <comma separated member ports>; takes effect once topology is stable.
+group 1 2,3,4
+stable 3
+capture-all 1 1
+# Broadcast from 02:00:00:00:00:01: exactly one copy exits the group.
+frame 1 ffffffffffff02000000000188b56669626572736c696365
+# Unknown unicast likewise resolves to a single healthy member.
+frame 1 02000000006302000000000188b5756e6b6e6f776e
+# Fail one member at epoch 4 but do not stabilize: forwarding stays frozen.
+block 2 4
+frame 1 ffffffffffff02000000000188b5626c6f636b6564
+# Stabilize epoch 4: the group view commits and traffic fails over.
+stable 4
+frame 1 ffffffffffff02000000000188b56661696c6f766572
