@@ -1,5 +1,5 @@
 use crate::codec::{EthernetFrame, MacAddr, VlanId};
-use crate::fdb::{ForwardingDatabase, LookupDisposition};
+use crate::fdb::{ForwardingDatabase, LookupDisposition, SuppressionInfo};
 use crate::ports::{ClassifiedFrame, PortError, PortId, PortTable};
 use crate::topology::Topology;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +13,47 @@ pub enum DestinationClass {
     KnownUnicast,
     UnknownUnicast,
     SuppressedUnicast,
+}
+
+/// Why a forwarding decision sent the frame to multiple ports (or to one).
+/// This is the explicit "why did this frame flood?" answer carried by every
+/// plan and receipt, including the MAC-flap suppression case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FloodReason {
+    /// Unicast with a valid FDB hit: forwarded to the single learned port.
+    KnownUnicast,
+    /// Broadcast destination: flooded per broadcast rules.
+    Broadcast,
+    /// Multicast destination (no multicast table in this bridge): flooded.
+    Multicast,
+    /// Unicast with no usable FDB entry (missing or aged out): flooded as
+    /// unknown unicast.
+    UnknownUnicast,
+    /// Unicast whose `(VLAN, MAC)` source/destination key is under MAC-flap
+    /// suppression: flooded using exactly the unknown-unicast egress rule.
+    /// The trigger sequence and remaining time are in `ForwardPlan.suppression`.
+    MacFlapSuppression,
+}
+
+impl FloodReason {
+    pub fn floods(self) -> bool {
+        matches!(
+            self,
+            Self::Broadcast | Self::Multicast | Self::UnknownUnicast | Self::MacFlapSuppression
+        )
+    }
+}
+
+impl Display for FloodReason {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::KnownUnicast => "known-unicast",
+            Self::Broadcast => "broadcast",
+            Self::Multicast => "multicast",
+            Self::UnknownUnicast => "unknown-unicast",
+            Self::MacFlapSuppression => "mac-flap-suppression",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +80,12 @@ pub struct ForwardPlan {
     pub vlan: VlanId,
     pub destination: MacAddr,
     pub class: DestinationClass,
+    /// Machine-readable reason for the egress shape; for flooded frames this
+    /// states exactly why flooding happened (including flap suppression).
+    pub flood_reason: FloodReason,
+    /// Suppression details when `flood_reason == MacFlapSuppression`: the
+    /// triggering port sequence, deadline and remaining suppression ticks.
+    pub suppression: Option<SuppressionInfo>,
     pub egress: Vec<PortId>,
     pub candidates: Vec<CandidateDecision>,
     pub port_generation: u64,
@@ -101,17 +148,46 @@ impl Planner {
             .checked_add(1)
             .ok_or(ForwardError::DecisionIdExhausted)?;
         let destination = classified.frame.destination;
-        let (class, learned_port) = if destination.is_broadcast() {
-            (DestinationClass::Broadcast, None)
+        let (class, learned_port, flood_reason, suppression) = if destination.is_broadcast() {
+            (
+                DestinationClass::Broadcast,
+                None,
+                FloodReason::Broadcast,
+                None,
+            )
         } else if destination.is_multicast() {
-            (DestinationClass::Multicast, None)
+            (
+                DestinationClass::Multicast,
+                None,
+                FloodReason::Multicast,
+                None,
+            )
         } else {
             match fdb.lookup(classified.vlan, destination, now) {
-                LookupDisposition::Hit(entry) => (DestinationClass::KnownUnicast, Some(entry.port)),
-                LookupDisposition::Missing | LookupDisposition::Expired(_) => {
-                    (DestinationClass::UnknownUnicast, None)
+                LookupDisposition::Hit(entry) => (
+                    DestinationClass::KnownUnicast,
+                    Some(entry.port),
+                    FloodReason::KnownUnicast,
+                    None,
+                ),
+                LookupDisposition::Missing | LookupDisposition::Expired(_) => (
+                    DestinationClass::UnknownUnicast,
+                    None,
+                    FloodReason::UnknownUnicast,
+                    None,
+                ),
+                LookupDisposition::HeldDown(entry) => {
+                    // Suppressed unicast follows the unknown-unicast egress
+                    // rule exactly: no learned target, so every eligible port
+                    // in the VLAN receives a copy.
+                    let info = SuppressionInfo::from_entry(&entry, now);
+                    (
+                        DestinationClass::SuppressedUnicast,
+                        None,
+                        FloodReason::MacFlapSuppression,
+                        info,
+                    )
                 }
-                LookupDisposition::HeldDown(_) => (DestinationClass::SuppressedUnicast, None),
             }
         };
         let target_only = if class == DestinationClass::KnownUnicast {
@@ -157,6 +233,8 @@ impl Planner {
             vlan: classified.vlan,
             destination,
             class,
+            flood_reason,
+            suppression,
             egress,
             candidates,
             port_generation: ports.generation(),

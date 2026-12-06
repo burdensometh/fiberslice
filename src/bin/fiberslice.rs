@@ -1,10 +1,14 @@
-use fiberslice::bridge::{deliver_over_loopback, run_scenario, run_workload, WorkloadConfig};
+use fiberslice::bridge::{
+    deliver_over_loopback, run_scenario, run_workload, BridgeConfig, ScenarioReport, WorkloadConfig,
+};
 use fiberslice::capture::{CaptureRule, PointFilter};
 use fiberslice::codec::{hex_encode, EthernetFrame, MacAddr, VlanId};
+use fiberslice::fdb::LearningPolicy;
 use fiberslice::ports::{PortConfig, PortId};
 use fiberslice::{Bridge, BridgeError};
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -26,10 +30,7 @@ fn run() -> Result<(), BridgeError> {
             let input = fs::read_to_string(path).map_err(|e| BridgeError::Io(e.to_string()))?;
             let mut bridge = Bridge::new(Default::default())?;
             let report = run_scenario(&mut bridge, &input)?;
-            println!(
-                "events={} frames={} decisions={:?} egress={:?} errors={:?}",
-                report.events, report.frames, report.decisions, report.egress_ports, report.errors
-            );
+            print_scenario_report(&report);
             if report.errors.is_empty() {
                 Ok(())
             } else {
@@ -38,6 +39,7 @@ fn run() -> Result<(), BridgeError> {
                 ))
             }
         }
+        [command] if command == "flap-demo" => flap_demo(),
         [command, path] if command == "snapshot-demo" => {
             let mut bridge = make_bridge()?;
             let _ = send_broadcast(&mut bridge)?;
@@ -79,10 +81,160 @@ fn run() -> Result<(), BridgeError> {
                 .map_err(|_| BridgeError::Scenario("invalid lookups".into()))?,
         }),
         _ => {
-            println!("FiberSlice VLAN bridge lab\n\nusage:\n  fiberslice demo\n  fiberslice loopback-demo\n  fiberslice scenario <file>\n  fiberslice snapshot-demo <file>\n  fiberslice restore <file> <downtime_ticks>\n  fiberslice workload [ports fdb_entries lookups]");
+            println!("FiberSlice VLAN bridge lab\n\nusage:\n  fiberslice demo\n  fiberslice loopback-demo\n  fiberslice flap-demo\n  fiberslice scenario <file>\n  fiberslice snapshot-demo <file>\n  fiberslice restore <file> <downtime_ticks>\n  fiberslice workload [ports fdb_entries lookups]");
             Ok(())
         }
     }
+}
+
+fn port_seq_text(ports: &[PortId]) -> String {
+    format!(
+        "[{}]",
+        ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn print_scenario_report(report: &ScenarioReport) {
+    println!(
+        "events={} frames={} decisions={:?} egress={:?} errors={:?}",
+        report.events, report.frames, report.decisions, report.egress_ports, report.errors
+    );
+    for trace in &report.traces {
+        println!(
+            "frame #{:02} line={} tick={} decision={} vlan={} ingress={} dst={} class={:?} flood={} egress={} learn={}",
+            trace.frame_index + 1,
+            trace.line,
+            trace.tick,
+            trace.decision_id,
+            trace.vlan,
+            trace.ingress,
+            trace.destination,
+            trace.class,
+            trace.flood_reason,
+            port_seq_text(&trace.egress),
+            trace.learn_disposition,
+        );
+        if let Some(remaining) = trace.remaining_ticks {
+            println!(
+                "    suppression trigger={} until={} remaining={} (why this flooded: {})",
+                port_seq_text(&trace.trigger_ports),
+                trace.until.unwrap_or(0),
+                remaining,
+                trace.flood_reason
+            );
+        }
+    }
+    for key in &report.releases {
+        println!("suppression/timer release: {key}");
+    }
+}
+
+/// Scripted, self-checking MAC-flap suppression demonstration. It runs the
+/// bundled `examples/mac-flap.scenario` under a compact policy and prints the
+/// per-frame forwarding explanations plus the bridge status block. The
+/// invariant checks double as a smoke test for the feature contract.
+fn flap_demo() -> Result<(), BridgeError> {
+    let policy = LearningPolicy {
+        aging_ticks: 10_000,
+        move_window_ticks: 20,
+        move_limit: 3,
+        hold_down_ticks: 12,
+    };
+    let mut bridge = Bridge::new(BridgeConfig {
+        learning: policy,
+        ..BridgeConfig::default()
+    })?;
+    // Port topology is declared by the scenario file itself (same topology as
+    // the default-policy `scenario` run); only the timing policy is compacted.
+    let scenario_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("mac-flap.scenario");
+    let input = fs::read_to_string(&scenario_path)
+        .or_else(|_| fs::read_to_string("examples/mac-flap.scenario"))
+        .map_err(|e| BridgeError::Io(format!("cannot read mac-flap.scenario: {e}")))?;
+    let report = run_scenario(&mut bridge, &input)?;
+    print_scenario_report(&report);
+    println!();
+    println!("{}", bridge.status_text());
+
+    // ---- Contract checks (fail the command if the demo diverges) ----
+    if !report.errors.is_empty() {
+        return Err(BridgeError::Scenario(format!(
+            "flap-demo frame errors: {:?}",
+            report.errors
+        )));
+    }
+    let trace = |i: usize| &report.traces[i];
+    // Frames 1..=4 are the [1,2,1,2] flap; frame 4 crosses move_limit.
+    assert_eq!(
+        trace(3).learn_disposition,
+        fiberslice::LearnDisposition::HeldDown
+    );
+    assert_eq!(
+        trace(3).trigger_ports,
+        vec![port(1), port(2), port(1), port(2)]
+    );
+    assert_eq!(trace(3).remaining_ticks, Some(12));
+    // Frame 5: destination to suppressed MAC floods as unknown unicast.
+    assert_eq!(
+        trace(4).class,
+        fiberslice::DestinationClass::SuppressedUnicast
+    );
+    assert_eq!(
+        trace(4).flood_reason,
+        fiberslice::FloodReason::MacFlapSuppression
+    );
+    assert_eq!(trace(4).egress, vec![port(2), port(3)]);
+    assert_eq!(
+        trace(4).trigger_ports,
+        vec![port(1), port(2), port(1), port(2)]
+    );
+    assert!(trace(4).remaining_ticks.is_some_and(|r| r > 0));
+    // Frames 6/7: source refreshes during suppression are observed but do not
+    // release or re-arm; the sequence stays frozen.
+    assert_eq!(
+        trace(5).learn_disposition,
+        fiberslice::LearnDisposition::Suppressed
+    );
+    assert_eq!(
+        trace(6).learn_disposition,
+        fiberslice::LearnDisposition::Suppressed
+    );
+    assert_eq!(
+        trace(5).trigger_ports,
+        vec![port(1), port(2), port(1), port(2)]
+    );
+    // Frame 8: still flooded with shrinking remaining time.
+    assert_eq!(
+        trace(7).flood_reason,
+        fiberslice::FloodReason::MacFlapSuppression
+    );
+    assert_eq!(trace(7).egress, vec![port(2), port(3)]);
+    assert!(trace(7).remaining_ticks.unwrap() < trace(4).remaining_ticks.unwrap());
+    // Frames 9/10: same MAC in VLAN 20 learns and forwards unicast to port 4.
+    assert_eq!(trace(8).vlan, vlan(20));
+    assert_eq!(
+        trace(8).learn_disposition,
+        fiberslice::LearnDisposition::Inserted
+    );
+    assert_eq!(trace(9).vlan, vlan(20));
+    assert_eq!(trace(9).class, fiberslice::DestinationClass::KnownUnicast);
+    assert_eq!(trace(9).flood_reason, fiberslice::FloodReason::KnownUnicast);
+    assert_eq!(trace(9).egress, vec![port(4)]);
+    // Advance released the VLAN-10 suppression key; final frame is known unicast.
+    assert!(report
+        .releases
+        .iter()
+        .any(|k| k.vlan == vlan(10) && k.mac == MacAddr::new([2, 0, 0, 0, 0, 0x0a])));
+    assert_eq!(trace(10).class, fiberslice::DestinationClass::KnownUnicast);
+    assert_eq!(trace(10).egress, vec![port(2)]);
+    assert!(bridge.suppressions().is_empty());
+    println!("flap-demo OK: per-VLAN suppression, unknown-unicast flood, no silent release, sequence/remaining/reason reported");
+    Ok(())
 }
 
 fn workload(config: WorkloadConfig) -> Result<(), BridgeError> {

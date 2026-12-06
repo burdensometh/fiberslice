@@ -3,14 +3,16 @@ mod scenario;
 mod workload;
 
 pub use loopback::{deliver_over_loopback, LoopbackDelivery};
-pub use scenario::{run_scenario, ScenarioEvent, ScenarioReport};
+pub use scenario::{run_scenario, FrameTrace, ScenarioEvent, ScenarioReport};
 pub use workload::{run_workload, WorkloadConfig, WorkloadReport};
 
 use crate::capture::{
     CaptureError, CaptureRule, Observation, ObservationPoint, ObserveResult, Recorder,
 };
 use crate::codec::{decode, CodecError, VlanId};
-use crate::fdb::{AgeReceipt, FdbError, ForwardingDatabase, LearnReceipt, LearningPolicy};
+use crate::fdb::{
+    AgeReceipt, FdbError, FdbKey, ForwardingDatabase, LearnReceipt, LearningPolicy, SuppressionInfo,
+};
 use crate::forward::{ForwardError, ForwardPlan, MaterializedPlan, Planner, WireEgress};
 use crate::ports::{PortConfig, PortError, PortId, PortMode, PortTable};
 use crate::topology::{
@@ -44,6 +46,10 @@ pub struct ForwardReceipt {
     pub decision_id: u64,
     pub ingress: PortId,
     pub vlan: VlanId,
+    /// Timer sweep (aging + suppression release) executed at this tick before
+    /// learning/forwarding. Its `released` list makes suppression expiry an
+    /// explicit, observable event rather than a side effect of a source frame.
+    pub sweep: AgeReceipt,
     pub learn: LearnReceipt,
     pub plan: ForwardPlan,
     pub outputs: Vec<WireEgress>,
@@ -107,6 +113,79 @@ impl Bridge {
         self.tick = self.tick.saturating_add(delta);
         self.fdb.age(self.tick)
     }
+
+    /// All MAC-flap suppression records at the current bridge tick, sorted by
+    /// `(VLAN, MAC)`. Each record carries the triggering port sequence and the
+    /// remaining suppression ticks. The same MAC in another VLAN appears as a
+    /// separate key and is never included in this record's suppression.
+    pub fn suppressions(&self) -> Vec<SuppressionInfo> {
+        self.fdb.suppressions(self.tick)
+    }
+
+    /// Suppression detail for one `(VLAN, MAC)` key at the current bridge tick.
+    pub fn suppression_for(&self, key: FdbKey) -> Option<SuppressionInfo> {
+        self.fdb.suppression_info(key, self.tick)
+    }
+
+    /// Explicit management-plane release of a suppression. Learning/source
+    /// refreshes never invoke this; only the timer sweep (`advance` or the
+    /// per-process sweep) and this call release suppression.
+    pub fn clear_suppression(&mut self, key: FdbKey) -> bool {
+        self.fdb.clear_suppression(key).is_some()
+    }
+
+    /// Human-readable status block showing every suppression with its trigger
+    /// port sequence and remaining time, followed by the FDB entries.
+    pub fn status_text(&self) -> String {
+        let mut out = format!(
+            "FiberSlice status tick={} ports={} fdb_entries={} suppressions={}\n",
+            self.tick,
+            self.ports.len(),
+            self.fdb.len(),
+            self.fdb.suppressions(self.tick).len()
+        );
+        let suppressions = self.fdb.suppressions(self.tick);
+        if suppressions.is_empty() {
+            out.push_str("suppressions: none\n");
+        } else {
+            out.push_str("suppressions:\n");
+            for info in &suppressions {
+                out.push_str(&format!("  {info}\n"));
+            }
+        }
+        out.push_str("fdb:\n");
+        for (key, entry) in self.fdb.iter() {
+            let state = match entry.state {
+                crate::fdb::EntryState::Active => "active".to_string(),
+                crate::fdb::EntryState::HeldDown { until } => {
+                    format!(
+                        "suppressed until={until} remaining={}",
+                        until.saturating_sub(self.tick)
+                    )
+                }
+            };
+            let ttl = entry
+                .expires_at
+                .map(|end| end.saturating_sub(self.tick))
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into());
+            let seq = if entry.flap_ports.is_empty() {
+                "-".to_string()
+            } else {
+                entry
+                    .flap_ports
+                    .iter()
+                    .map(PortId::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            out.push_str(&format!(
+                "  {} port={} kind={} state={} moves={} ttl={} trigger_seq=[{}]\n",
+                key, entry.port, entry.kind, state, entry.move_count, ttl, seq
+            ));
+        }
+        out
+    }
     pub fn apply_port(&mut self, config: PortConfig) -> Result<u64, BridgeError> {
         let id = config.id;
         let changed = self
@@ -162,6 +241,11 @@ impl Bridge {
         bytes: &[u8],
     ) -> Result<ForwardReceipt, BridgeError> {
         self.tick = self.tick.saturating_add(1);
+        // Advance the FDB timer authority at the new tick before any learning or
+        // lookup: aged entries are removed and expired suppressions are released
+        // here, and the release is carried in the receipt instead of happening
+        // silently inside a source-refresh path.
+        let sweep = self.fdb.age(self.tick);
         let decoded = decode(bytes).map_err(BridgeError::Codec)?;
         let ingress_tagged = decoded.tag.is_some();
         let classified = self
@@ -233,6 +317,7 @@ impl Bridge {
             decision_id: plan.decision_id,
             ingress,
             vlan: classified.vlan,
+            sweep,
             learn,
             plan,
             outputs,

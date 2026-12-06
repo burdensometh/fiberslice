@@ -1,0 +1,43 @@
+# MAC flap suppression: one VLAN is suppressed, the same MAC in another VLAN
+# keeps learning and forwarding.
+#
+# Topology: ports 1/2 are access in VLAN 10 (the flap domain), port 4 is
+# access in VLAN 20, port 3 is a trunk carrying 10,20 with no native VLAN.
+# Default learning policy: move_window=30 ticks, move_limit=3 moves,
+# hold_down=60 ticks. Every `frame` event advances the bridge tick by one.
+access 1 flap-a 10
+access 2 flap-b 10
+access 4 tenant-c 20
+trunk 3 uplink 10,20 -
+# 1) MAC 02:00:00:00:00:0a drifts 1 -> 2 -> 1 -> 2 inside the short window.
+#    The third move reaches move_limit and engages suppression at tick 4 with
+#    trigger sequence [1, 2, 1, 2] and deadline tick 64.
+frame 1 ffffffffffff02000000000a080001
+frame 2 ffffffffffff02000000000a080002
+frame 1 ffffffffffff02000000000a080003
+frame 2 ffffffffffff02000000000a080004
+# 2) A unicast destined to the suppressed MAC is handled as unknown unicast:
+#    every eligible VLAN-10 port receives it (egress [2, 3]; ingress 1 and the
+#    VLAN-20-only port 4 are excluded). The receipt reports
+#    flood=mac-flap-suppression with trigger=[1, 2, 1, 2] and remaining=59.
+frame 1 02000000000a02000000000908006473742d6d2d31
+# 3) Source refreshes from the flapping MAC arrive on the anchored port 2 and
+#    then on port 1. They are recorded as suppressed-source observations but
+#    must not release suppression, move the anchored port, or extend deadline.
+frame 2 ffffffffffff02000000000a0800726566726573682d7032
+frame 1 ffffffffffff02000000000a0800726566726573682d7031
+# 4) Another destination frame still floods for the same frozen sequence;
+#    remaining drops to 56.
+frame 1 02000000000a02000000000908006473742d6d2d32
+# 5) The SAME MAC in VLAN 20 is an independent (VLAN, MAC) key: it learns on
+#    port 4, and the tagged VLAN-20 frame arriving on trunk 3 is forwarded
+#    unicast to port 4 (flood=known-unicast, egress [4]).
+frame 4 ffffffffffff02000000000a080020
+frame 3 02000000000a0200000000098100001408007632302d6f6b
+# 6) Advance 55 ticks (tick 10 -> 65), past the tick-64 suppression deadline.
+#    The age sweep releases key (VLAN 10, MAC 02:00:00:00:00:0a); the release
+#    is reported in the scenario report's release list.
+advance 55
+# 7) Suppression is over: the VLAN-10 destination is known on the last anchored
+#    port 2 and the frame is forwarded to the single port [2].
+frame 1 02000000000a020000000009080061667465722d72656c65617365

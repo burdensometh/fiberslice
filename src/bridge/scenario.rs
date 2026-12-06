@@ -1,6 +1,8 @@
 use super::{Bridge, BridgeError};
 use crate::capture::{CaptureRule, PointFilter};
-use crate::codec::{hex_decode, VlanId};
+use crate::codec::{hex_decode, MacAddr, VlanId};
+use crate::fdb::{FdbKey, LearnDisposition};
+use crate::forward::{DestinationClass, FloodReason};
 use crate::ports::{PortConfig, PortId};
 use crate::topology::{PortRole, PortState, TopologyEvent};
 
@@ -40,17 +42,49 @@ pub enum ScenarioEvent {
         epoch: u64,
     },
 }
+
+/// One processed frame's observable forwarding explanation, suitable for the
+/// scenario transcript and for tests asserting flap-suppression behavior.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrameTrace {
+    /// Index of the frame event (0-based among `Frame` events).
+    pub frame_index: usize,
+    /// 1-based line number in the scenario file.
+    pub line: usize,
+    pub decision_id: u64,
+    pub tick: u64,
+    pub ingress: PortId,
+    pub vlan: VlanId,
+    pub destination: MacAddr,
+    pub class: DestinationClass,
+    pub flood_reason: FloodReason,
+    pub egress: Vec<PortId>,
+    pub learn_disposition: LearnDisposition,
+    /// Trigger port sequence of the suppression attached to this event, if any
+    /// (either the threshold-crossing learn or the destination lookup).
+    pub trigger_ports: Vec<PortId>,
+    /// Remaining suppression ticks at this frame's tick, when suppressed.
+    pub remaining_ticks: Option<u64>,
+    /// Suppression deadline, when suppressed.
+    pub until: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScenarioReport {
     pub events: usize,
     pub frames: usize,
     pub decisions: Vec<u64>,
     pub egress_ports: Vec<Vec<PortId>>,
+    /// Per-frame forwarding/learning explanations in event order.
+    pub traces: Vec<FrameTrace>,
+    /// Keys whose suppression (or FDB entry) was released by `advance` sweeps.
+    pub releases: Vec<FdbKey>,
     pub errors: Vec<String>,
 }
 
 pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, BridgeError> {
     let mut report = ScenarioReport::default();
+    let mut frame_index = 0usize;
     for (line_no, raw) in input.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -90,6 +124,31 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
                     report
                         .egress_ports
                         .push(r.outputs.iter().map(|o| o.port).collect());
+                    let suppression = r
+                        .plan
+                        .suppression
+                        .clone()
+                        .or_else(|| r.learn.suppression.clone());
+                    report.traces.push(FrameTrace {
+                        frame_index,
+                        line: line_no + 1,
+                        decision_id: r.decision_id,
+                        tick: r.tick,
+                        ingress: r.ingress,
+                        vlan: r.vlan,
+                        destination: r.plan.destination,
+                        class: r.plan.class,
+                        flood_reason: r.plan.flood_reason,
+                        egress: r.plan.egress.clone(),
+                        learn_disposition: r.learn.disposition,
+                        trigger_ports: suppression
+                            .as_ref()
+                            .map(|info| info.trigger_ports.clone())
+                            .unwrap_or_default(),
+                        remaining_ticks: suppression.as_ref().map(|info| info.remaining_ticks),
+                        until: suppression.as_ref().map(|info| info.until),
+                    });
+                    frame_index += 1;
                 }
                 Err(e) => report.errors.push(format!("line {}: {e}", line_no + 1)),
             },
@@ -112,7 +171,8 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
                 })?;
             }
             ScenarioEvent::Advance { ticks } => {
-                bridge.advance(ticks);
+                let age = bridge.advance(ticks);
+                report.releases.extend(age.released);
             }
             ScenarioEvent::Stable { epoch } => {
                 bridge.mark_topology_stable(epoch)?;

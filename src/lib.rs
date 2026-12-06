@@ -10,6 +10,8 @@ pub mod forward;
 pub mod ports;
 pub mod topology;
 
-pub use bridge::{Bridge, BridgeError, ForwardReceipt};
+pub use bridge::{Bridge, BridgeConfig, BridgeError, ForwardReceipt};
 pub use codec::{EthernetFrame, MacAddr, VlanId, VlanTag};
+pub use fdb::{FdbKey, LearnDisposition, LearningPolicy, SuppressionInfo};
+pub use forward::{DestinationClass, FloodReason, ForwardPlan};
 pub use ports::{PortConfig, PortId, PortMode, PortTable};
