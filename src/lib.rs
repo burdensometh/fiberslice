@@ -7,9 +7,16 @@ pub mod capture;
 pub mod codec;
 pub mod fdb;
 pub mod forward;
+pub mod generation;
 pub mod ports;
 pub mod topology;
 
 pub use bridge::{Bridge, BridgeError, ForwardReceipt};
 pub use codec::{EthernetFrame, MacAddr, VlanId, VlanTag};
-pub use ports::{PortConfig, PortId, PortMode, PortTable};
+pub use generation::{
+    ConfigGeneration, ConfigGenerationBatch, ConfigGenerationStatus, ConfigurationGeneration,
+    GenerationBatch, GenerationCommitReceipt, GenerationError, GenerationPreparation,
+    GenerationStatus, GenerationTx, PortGeneration, PortGenerationBatch, PortGenerationStatus,
+    PortGenerationTransaction,
+};
+pub use ports::{PortConfig, PortId, PortMode, PortMutation, PortTable};

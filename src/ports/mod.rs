@@ -1,7 +1,16 @@
 use crate::codec::{CodecError, EthernetFrame, VlanId, VlanTag};
+use crate::generation::GenerationPreparation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+
+/// Grouped configuration-generation types, re-exported for convenience so the
+/// batch/status API is reachable from the port authority module.
+pub use crate::generation::{
+    ConfigGeneration, ConfigGenerationBatch, ConfigGenerationStatus, ConfigurationGeneration,
+    GenerationBatch, GenerationCommitReceipt, GenerationError, GenerationStatus, PortGeneration,
+    PortGenerationBatch, PortGenerationStatus,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PortId(u16);
@@ -74,6 +83,47 @@ pub struct PortConfig {
     pub isolation_group: Option<String>,
     pub mirror_ingress: bool,
     pub mirror_egress: bool,
+}
+
+/// One atomic mutation inside a grouped configuration generation.
+///
+/// A group of [`PortMutation`]s is staged off the active table and committed as
+/// a single port-table generation, so forwarding never observes a mixture of
+/// rules from a partially updated access/trunk group.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PortMutation {
+    /// Insert or replace a complete port configuration.
+    Put(PortConfig),
+    /// Remove a port, guarded by its expected revision.
+    Delete { id: PortId, expected_revision: u64 },
+}
+
+impl PortMutation {
+    pub fn put(config: PortConfig) -> Self {
+        Self::Put(config)
+    }
+
+    pub fn delete(id: PortId, expected_revision: u64) -> Self {
+        Self::Delete {
+            id,
+            expected_revision,
+        }
+    }
+
+    pub fn port_id(&self) -> PortId {
+        match self {
+            Self::Put(config) => config.id,
+            Self::Delete { id, .. } => *id,
+        }
+    }
+
+    pub fn is_put(&self) -> bool {
+        matches!(self, Self::Put(_))
+    }
+
+    pub fn is_delete(&self) -> bool {
+        matches!(self, Self::Delete { .. })
+    }
 }
 
 impl PortConfig {
@@ -170,6 +220,12 @@ impl PortTable {
         self.generation
     }
 
+    /// Status view of this table's active generation (a preparation staged in
+    /// a private candidate is reported by the owning [`crate::Bridge`]).
+    pub fn generation_status(&self) -> GenerationStatus {
+        GenerationStatus::new(self.generation, None)
+    }
+
     pub fn len(&self) -> usize {
         self.ports.len()
     }
@@ -191,6 +247,15 @@ impl PortTable {
     }
 
     pub fn apply(&mut self, config: PortConfig) -> Result<u64, PortError> {
+        self.apply_one(config)?;
+        self.generation = self.generation.saturating_add(1);
+        Ok(self.generation)
+    }
+
+    /// Validate and insert one configuration without bumping the table
+    /// generation. Used while staging a group into a candidate table so the
+    /// whole group can share a single generation at commit.
+    pub(crate) fn apply_one(&mut self, config: PortConfig) -> Result<(), PortError> {
         config.validate()?;
         if let Some(existing) = self.ports.get(&config.id) {
             if config.revision <= existing.revision {
@@ -210,11 +275,20 @@ impl PortTable {
             self.names.remove(&previous.name);
         }
         self.names.insert(config.name.clone(), config.id);
-        self.generation = self.generation.saturating_add(1);
-        Ok(self.generation)
+        Ok(())
     }
 
     pub fn remove(&mut self, id: PortId, expected_revision: u64) -> Result<PortConfig, PortError> {
+        let removed = self.remove_one(id, expected_revision)?;
+        self.generation = self.generation.saturating_add(1);
+        Ok(removed)
+    }
+
+    pub(crate) fn remove_one(
+        &mut self,
+        id: PortId,
+        expected_revision: u64,
+    ) -> Result<PortConfig, PortError> {
         let current = self.ports.get(&id).ok_or(PortError::UnknownPort(id))?;
         if current.revision != expected_revision {
             return Err(PortError::RevisionMismatch {
@@ -225,8 +299,71 @@ impl PortTable {
         }
         let removed = self.ports.remove(&id).expect("checked port");
         self.names.remove(&removed.name);
-        self.generation = self.generation.saturating_add(1);
         Ok(removed)
+    }
+
+    /// Apply a whole group of mutations as one configuration generation.
+    ///
+    /// All mutations are validated and applied to this table, but the generation
+    /// counter advances exactly once. Callers building a staged generation
+    /// should invoke this on a private clone and swap the clone in only after
+    /// every mutation succeeds, so the active table never exposes a partial
+    /// group. On error the receiver may be partially mutated; use a clone when
+    /// atomicity of the active table matters.
+    pub fn apply_mutations(&mut self, mutations: &[PortMutation]) -> Result<u64, PortError> {
+        for mutation in mutations {
+            match mutation {
+                PortMutation::Put(config) => self.apply_one(config.clone())?,
+                PortMutation::Delete {
+                    id,
+                    expected_revision,
+                } => {
+                    self.remove_one(*id, *expected_revision)?;
+                }
+            }
+        }
+        self.generation = self.generation.saturating_add(1);
+        Ok(self.generation)
+    }
+
+    /// Apply a group of complete port configurations as one generation
+    /// (single generation bump). Each config still obeys the revision contract;
+    /// callers updating existing ports must supply a newer revision.
+    pub fn apply_batch(&mut self, configs: Vec<PortConfig>) -> Result<u64, PortError> {
+        let mutations = configs
+            .into_iter()
+            .map(PortMutation::Put)
+            .collect::<Vec<_>>();
+        self.apply_mutations(&mutations)
+    }
+
+    /// Build the committed table for a [`crate::generation::ConfigGenerationBatch`]
+    /// against this table (a clone with exactly one generation bump).
+    pub fn commit_generation_batch(
+        &self,
+        batch: &crate::generation::ConfigGenerationBatch,
+    ) -> Result<PortTable, crate::generation::GenerationError> {
+        batch.apply_to(self)
+    }
+
+    /// Set the table generation directly. Used by the generation transaction to
+    /// reserve the single generation id a staged group will commit under.
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    /// Open a grouped configuration generation against this table, reserving
+    /// the next generation id for the whole group.
+    pub fn open_generation(&self) -> GenerationPreparation {
+        GenerationPreparation::open(self)
+    }
+
+    /// Commit a preparation by replacing this table with its candidate in one
+    /// assignment. Returns the committed generation.
+    pub fn commit_generation_preparation(&mut self, preparation: GenerationPreparation) -> u64 {
+        let (candidate, _mutations) = preparation.into_parts();
+        *self = candidate;
+        self.generation
     }
 
     pub fn classify_ingress(

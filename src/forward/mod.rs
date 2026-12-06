@@ -5,7 +5,6 @@ use crate::topology::Topology;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DestinationClass {
     Broadcast,
@@ -66,6 +65,14 @@ pub struct MaterializedPlan {
 #[derive(Clone, Debug, Default)]
 pub struct Planner {
     next_decision_id: u64,
+    /// Every issued decision id mapped to the port generation it bound to.
+    issued: BTreeMap<u64, u64>,
+    /// Decisions whose plan was successfully materialized (generated and sent
+    /// through the materialization step).
+    materialized: BTreeSet<u64>,
+    /// Decisions explicitly invalidated by a generation commit, mapped to the
+    /// generation that superseded them.
+    invalidated: BTreeMap<u64, u64>,
 }
 
 impl Planner {
@@ -77,6 +84,82 @@ impl Planner {
     }
     pub fn restore_cursor(&mut self, cursor: u64) {
         self.next_decision_id = cursor;
+    }
+
+    /// Explicitly invalidate every plan that was issued against
+    /// `planned_generation` and has not yet been materialized.
+    ///
+    /// Returns the decision ids that were invalidated, sorted. Already
+    /// materialized plans and plans invalidated earlier are left untouched.
+    pub fn invalidate_generation(
+        &mut self,
+        planned_generation: u64,
+        committed_generation: u64,
+    ) -> Vec<u64> {
+        let mut invalidated = Vec::new();
+        for (decision_id, generation) in &self.issued {
+            if *generation == planned_generation
+                && !self.materialized.contains(decision_id)
+                && !self.invalidated.contains_key(decision_id)
+            {
+                self.invalidated.insert(*decision_id, committed_generation);
+                invalidated.push(*decision_id);
+            }
+        }
+        invalidated
+    }
+
+    /// Invalidate a single outstanding decision. Returns `true` if this call
+    /// performed the invalidation.
+    pub fn invalidate_decision(&mut self, decision_id: u64, committed_generation: u64) -> bool {
+        if self.invalidated.contains_key(&decision_id) {
+            return false;
+        }
+        self.invalidated.insert(decision_id, committed_generation);
+        true
+    }
+
+    /// Whether a decision was explicitly invalidated by a generation commit.
+    pub fn is_plan_invalidated(&self, decision_id: u64) -> bool {
+        self.invalidated.contains_key(&decision_id)
+    }
+
+    /// The generation that invalidated a decision, if any.
+    pub fn invalidated_by_generation(&self, decision_id: u64) -> Option<u64> {
+        self.invalidated.get(&decision_id).copied()
+    }
+
+    /// All explicitly invalidated decision ids, sorted.
+    pub fn invalidated_decisions(&self) -> Vec<u64> {
+        self.invalidated.keys().copied().collect()
+    }
+
+    /// Remove and return all explicitly invalidated decision ids (consume the
+    /// invalidation ledger).
+    pub fn drain_invalidated(&mut self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.invalidated.keys().copied().collect();
+        ids.sort();
+        self.invalidated.clear();
+        ids
+    }
+
+    /// The port generation a decision was bound to when planned.
+    pub fn plan_generation(&self, decision_id: u64) -> Option<u64> {
+        self.issued.get(&decision_id).copied()
+    }
+
+    /// All decision ids issued against a given port generation, sorted.
+    pub fn decisions_for_generation(&self, generation: u64) -> Vec<u64> {
+        self.issued
+            .iter()
+            .filter_map(|(decision_id, bound)| (*bound == generation).then_some(*decision_id))
+            .collect()
+    }
+
+    /// Mark a decision as materialized so a later generation commit does not
+    /// treat it as an outstanding unsent plan.
+    pub fn mark_materialized(&mut self, decision_id: u64) {
+        self.materialized.insert(decision_id);
     }
 
     pub fn plan(
@@ -100,6 +183,8 @@ impl Planner {
             .next_decision_id
             .checked_add(1)
             .ok_or(ForwardError::DecisionIdExhausted)?;
+        let decision_id = self.next_decision_id;
+        self.issued.insert(decision_id, ports.generation());
         let destination = classified.frame.destination;
         let (class, learned_port) = if destination.is_broadcast() {
             (DestinationClass::Broadcast, None)
@@ -152,7 +237,7 @@ impl Planner {
         }
         egress.sort();
         Ok(ForwardPlan {
-            decision_id: self.next_decision_id,
+            decision_id,
             ingress: classified.ingress_port,
             vlan: classified.vlan,
             destination,
@@ -174,6 +259,13 @@ impl Planner {
         topology: &Topology,
         fdb: &ForwardingDatabase,
     ) -> Result<(), ForwardError> {
+        if let Some(&committed_generation) = self.invalidated.get(&plan.decision_id) {
+            return Err(ForwardError::PlanInvalidated {
+                decision_id: plan.decision_id,
+                planned_generation: plan.port_generation,
+                committed_generation,
+            });
+        }
         if plan.port_generation != ports.generation() {
             return Err(ForwardError::PortGenerationChanged {
                 planned: plan.port_generation,
@@ -204,7 +296,7 @@ impl Planner {
     }
 
     pub fn materialize(
-        &self,
+        &mut self,
         plan: &ForwardPlan,
         classified: &ClassifiedFrame,
         ports: &PortTable,
@@ -231,6 +323,7 @@ impl Planner {
                 frame: e.frame,
             });
         }
+        self.materialized.insert(plan.decision_id);
         Ok(MaterializedPlan {
             plan: plan.clone(),
             outputs,
@@ -295,10 +388,27 @@ pub enum ForwardError {
     DecisionIdExhausted,
     IngressBlocked(PortId),
     EgressBlocked(PortId),
-    IngressGenerationChanged { classified: u64, current: u64 },
-    PortGenerationChanged { planned: u64, current: u64 },
-    TopologyGenerationChanged { planned: u64, current: u64 },
-    FdbRevisionChanged { planned: u64, current: u64 },
+    IngressGenerationChanged {
+        classified: u64,
+        current: u64,
+    },
+    PortGenerationChanged {
+        planned: u64,
+        current: u64,
+    },
+    TopologyGenerationChanged {
+        planned: u64,
+        current: u64,
+    },
+    FdbRevisionChanged {
+        planned: u64,
+        current: u64,
+    },
+    PlanInvalidated {
+        decision_id: u64,
+        planned_generation: u64,
+        committed_generation: u64,
+    },
     Port(PortError),
     Codec(String),
 }
@@ -324,6 +434,14 @@ impl Display for ForwardError {
             Self::FdbRevisionChanged { planned, current } => {
                 write!(f, "FDB revision changed from {planned} to {current}")
             }
+            Self::PlanInvalidated {
+                decision_id,
+                planned_generation,
+                committed_generation,
+            } => write!(
+                f,
+                "plan {decision_id} bound to configuration generation {planned_generation} was explicitly invalidated by commit to generation {committed_generation}"
+            ),
             Self::Port(e) => e.fmt(f),
             Self::Codec(e) => write!(f, "frame encoding failed: {e}"),
         }

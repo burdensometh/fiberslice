@@ -1,6 +1,7 @@
 use super::{Bridge, BridgeError};
 use crate::capture::{CaptureRule, PointFilter};
 use crate::codec::{hex_decode, VlanId};
+use crate::generation::GenerationStatus;
 use crate::ports::{PortConfig, PortId};
 use crate::topology::{PortRole, PortState, TopologyEvent};
 
@@ -39,6 +40,27 @@ pub enum ScenarioEvent {
     Stable {
         epoch: u64,
     },
+    /// Begin staging a grouped configuration generation.
+    GenBegin,
+    /// Stage an access port into the open generation.
+    GenAccess {
+        port: PortId,
+        name: String,
+        vlan: VlanId,
+    },
+    /// Stage a trunk port into the open generation.
+    GenTrunk {
+        port: PortId,
+        name: String,
+        allowed: Vec<VlanId>,
+        native: Option<VlanId>,
+    },
+    /// Commit the open generation atomically.
+    GenCommit,
+    /// Abort the open generation.
+    GenAbort,
+    /// Record the preparing/active generation status.
+    GenStatus,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScenarioReport {
@@ -47,6 +69,10 @@ pub struct ScenarioReport {
     pub decisions: Vec<u64>,
     pub egress_ports: Vec<Vec<PortId>>,
     pub errors: Vec<String>,
+    /// Text lines emitted by `gen-status` and `gen-commit` events.
+    pub generation_log: Vec<String>,
+    /// Structured status snapshots recorded by `gen-status` events.
+    pub generation_statuses: Vec<GenerationStatus>,
 }
 
 pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, BridgeError> {
@@ -117,6 +143,43 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
             ScenarioEvent::Stable { epoch } => {
                 bridge.mark_topology_stable(epoch)?;
             }
+            ScenarioEvent::GenBegin => {
+                let target = bridge.begin_port_generation()?;
+                report
+                    .generation_log
+                    .push(format!("generation begin preparing={target}"));
+            }
+            ScenarioEvent::GenAccess { port, name, vlan } => {
+                bridge.stage_access(port, name, vlan)?;
+            }
+            ScenarioEvent::GenTrunk {
+                port,
+                name,
+                allowed,
+                native,
+            } => {
+                bridge.stage_trunk(port, name, allowed, native)?;
+            }
+            ScenarioEvent::GenCommit => {
+                let receipt = bridge.commit_port_generation()?;
+                report.generation_log.push(format!(
+                    "generation commit active={} previous={} changed={:?} invalidated={:?}",
+                    receipt.generation,
+                    receipt.previous_generation,
+                    receipt.changed_ports,
+                    receipt.invalidated_decisions
+                ));
+                report.generation_statuses.push(receipt.status.clone());
+            }
+            ScenarioEvent::GenAbort => {
+                bridge.abort_port_generation()?;
+                report.generation_log.push("generation abort".into());
+            }
+            ScenarioEvent::GenStatus => {
+                let status = bridge.generation_status();
+                report.generation_log.push(status.to_string());
+                report.generation_statuses.push(status);
+            }
         }
     }
     Ok(report)
@@ -169,6 +232,44 @@ fn parse_event(line: &str) -> Result<ScenarioEvent, String> {
         ["stable", epoch] => Ok(ScenarioEvent::Stable {
             epoch: number(epoch, "epoch")?,
         }),
+        ["gen-begin"]
+        | ["generation-begin"]
+        | ["begin-generation"]
+        | ["begin-batch"]
+        | ["batch-begin"] => Ok(ScenarioEvent::GenBegin),
+        ["gen-access", id, name, vlan_text]
+        | ["stage-access", id, name, vlan_text]
+        | ["prepare-access", id, name, vlan_text] => Ok(ScenarioEvent::GenAccess {
+            port: port(id)?,
+            name: (*name).into(),
+            vlan: vlan(vlan_text)?,
+        }),
+        ["gen-trunk", id, name, allowed, native]
+        | ["stage-trunk", id, name, allowed, native]
+        | ["prepare-trunk", id, name, allowed, native] => {
+            let allowed = allowed
+                .split(',')
+                .map(vlan)
+                .collect::<Result<Vec<_>, _>>()?;
+            let native = if *native == "-" {
+                None
+            } else {
+                Some(vlan(native)?)
+            };
+            Ok(ScenarioEvent::GenTrunk {
+                port: port(id)?,
+                name: (*name).into(),
+                allowed,
+                native,
+            })
+        }
+        ["gen-commit"] | ["generation-commit"] | ["commit-generation"] | ["commit-batch"] => {
+            Ok(ScenarioEvent::GenCommit)
+        }
+        ["gen-abort"] | ["generation-abort"] | ["abort-generation"] | ["cancel-generation"] => {
+            Ok(ScenarioEvent::GenAbort)
+        }
+        ["gen-status"] | ["generation-status"] | ["status"] => Ok(ScenarioEvent::GenStatus),
         _ => Err(format!("unknown event: {line}")),
     }
 }

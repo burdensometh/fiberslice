@@ -12,7 +12,11 @@ use crate::capture::{
 use crate::codec::{decode, CodecError, VlanId};
 use crate::fdb::{AgeReceipt, FdbError, ForwardingDatabase, LearnReceipt, LearningPolicy};
 use crate::forward::{ForwardError, ForwardPlan, MaterializedPlan, Planner, WireEgress};
-use crate::ports::{PortConfig, PortError, PortId, PortMode, PortTable};
+use crate::generation::{
+    ConfigGenerationBatch, GenerationCommitReceipt, GenerationError, GenerationPreparation,
+    GenerationStatus,
+};
+use crate::ports::{PortConfig, PortError, PortId, PortMode, PortMutation, PortTable};
 use crate::topology::{
     PortRole, PortState, Topology, TopologyError, TopologyEvent, TopologyReceipt,
 };
@@ -52,6 +56,34 @@ pub struct ForwardReceipt {
     pub encoded_bytes: usize,
 }
 
+/// A plan generated against a configuration generation but not yet
+/// materialized/sent.
+///
+/// Obtain one with [`Bridge::plan_forward`], then either send it with
+/// [`Bridge::send_prepared`] or let a generation commit explicitly invalidate
+/// it. The raw ingress bytes are borrowed for the lifetime of the pending
+/// forward so capture observations can record the exact wire bytes.
+pub struct PendingForward<'a> {
+    pub ingress: PortId,
+    pub bytes: &'a [u8],
+    pub ingress_tagged: bool,
+    pub classified: crate::ports::ClassifiedFrame,
+    pub learn: LearnReceipt,
+    pub plan: ForwardPlan,
+}
+
+impl<'a> PendingForward<'a> {
+    /// The decision identifier of the retained plan.
+    pub fn decision_id(&self) -> u64 {
+        self.plan.decision_id
+    }
+
+    /// The port-table generation the retained plan was bound to.
+    pub fn generation(&self) -> u64 {
+        self.plan.port_generation
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Bridge {
     config: BridgeConfig,
@@ -62,6 +94,8 @@ pub struct Bridge {
     capture: Recorder,
     planner: Planner,
     last_receipt: Option<ForwardReceipt>,
+    generation_tx: Option<GenerationPreparation>,
+    last_generation_commit: Option<GenerationCommitReceipt>,
 }
 
 impl Bridge {
@@ -78,6 +112,8 @@ impl Bridge {
             capture,
             planner: Planner::new(),
             last_receipt: None,
+            generation_tx: None,
+            last_generation_commit: None,
         })
     }
     pub fn tick(&self) -> u64 {
@@ -97,6 +133,61 @@ impl Bridge {
     }
     pub fn last_receipt(&self) -> Option<&ForwardReceipt> {
         self.last_receipt.as_ref()
+    }
+    /// The planning authority, including the explicit plan-invalidation ledger.
+    pub fn planner(&self) -> &Planner {
+        &self.planner
+    }
+    /// The current active port-table (configuration) generation.
+    pub fn generation(&self) -> u64 {
+        self.ports.generation()
+    }
+    /// The preparing generation id while a grouped update is staged, else `None`.
+    pub fn preparing_generation(&self) -> Option<u64> {
+        self.generation_tx
+            .as_ref()
+            .map(GenerationPreparation::target_generation)
+    }
+    /// Decisions explicitly invalidated by configuration-generation commits.
+    pub fn invalidated_plan_decisions(&self) -> Vec<u64> {
+        self.planner.invalidated_decisions()
+    }
+    /// Alias for [`Bridge::invalidated_plan_decisions`].
+    pub fn invalidated_plans(&self) -> Vec<u64> {
+        self.planner.invalidated_decisions()
+    }
+    /// Decision ids bound to the generation superseded by the last commit.
+    pub fn superseded_plan_decisions(&self) -> Vec<u64> {
+        self.last_generation_commit
+            .as_ref()
+            .map(|receipt| receipt.superseded_decisions.clone())
+            .unwrap_or_default()
+    }
+    /// The receipt of the most recent configuration-generation commit.
+    pub fn last_generation_commit(&self) -> Option<&GenerationCommitReceipt> {
+        self.last_generation_commit.as_ref()
+    }
+    /// Whether a decision is still valid (not explicitly invalidated).
+    pub fn is_plan_valid(&self, decision_id: u64) -> bool {
+        !self.planner.is_plan_invalidated(decision_id)
+    }
+    /// Low-level materialization of a retained plan, with generation and
+    /// explicit-invalidation checks.
+    pub fn materialize_plan(
+        &mut self,
+        plan: &ForwardPlan,
+        classified: &crate::ports::ClassifiedFrame,
+    ) -> Result<MaterializedPlan, BridgeError> {
+        self.planner
+            .materialize(
+                plan,
+                classified,
+                &self.ports,
+                &self.topology,
+                &self.fdb,
+                self.config.pad_to_minimum,
+            )
+            .map_err(BridgeError::Forward)
     }
     pub fn replace_capture_rules(&mut self, rules: Vec<CaptureRule>) -> Result<(), BridgeError> {
         self.capture
@@ -161,6 +252,18 @@ impl Bridge {
         ingress: PortId,
         bytes: &[u8],
     ) -> Result<ForwardReceipt, BridgeError> {
+        let (classified, ingress_tagged, learn) = self.classify_learn(ingress, bytes)?;
+        let plan = self.make_plan(&classified)?;
+        self.complete_receipt(ingress, bytes, ingress_tagged, classified, learn, plan)
+    }
+
+    /// First half of [`Bridge::process`]: advance the tick, decode, classify
+    /// against the active generation and learn the source MAC.
+    fn classify_learn(
+        &mut self,
+        ingress: PortId,
+        bytes: &[u8],
+    ) -> Result<(crate::ports::ClassifiedFrame, bool, LearnReceipt), BridgeError> {
         self.tick = self.tick.saturating_add(1);
         let decoded = decode(bytes).map_err(BridgeError::Codec)?;
         let ingress_tagged = decoded.tag.is_some();
@@ -181,16 +284,37 @@ impl Bridge {
                 self.topology.applied_epoch(),
             )
             .map_err(BridgeError::Fdb)?;
-        let plan = self
-            .planner
+        Ok((classified, ingress_tagged, learn))
+    }
+
+    /// Plan the egress set against the current authorities.
+    fn make_plan(
+        &mut self,
+        classified: &crate::ports::ClassifiedFrame,
+    ) -> Result<ForwardPlan, BridgeError> {
+        self.planner
             .plan(
-                &classified,
+                classified,
                 &self.ports,
                 &self.fdb,
                 &self.topology,
                 self.tick,
             )
-            .map_err(BridgeError::Forward)?;
+            .map_err(BridgeError::Forward)
+    }
+
+    /// Second half of [`Bridge::process`]: capture the ingress bytes,
+    /// materialize every egress wire image, observe egress captures and build
+    /// the receipt.
+    fn complete_receipt(
+        &mut self,
+        ingress: PortId,
+        bytes: &[u8],
+        ingress_tagged: bool,
+        classified: crate::ports::ClassifiedFrame,
+        learn: LearnReceipt,
+        plan: ForwardPlan,
+    ) -> Result<ForwardReceipt, BridgeError> {
         let ingress_capture = self.capture.observe(Observation {
             decision_id: plan.decision_id,
             point: ObservationPoint::Ingress,
@@ -242,6 +366,568 @@ impl Bridge {
         };
         self.last_receipt = Some(receipt.clone());
         Ok(receipt)
+    }
+
+    /// Generate a forwarding plan under the current active generation without
+    /// materializing or sending it. The returned [`PendingForward`] retains the
+    /// plan; a later generation commit explicitly invalidates it, and
+    /// [`Bridge::send_prepared`] rejects an invalidated plan.
+    pub fn plan_forward<'a>(
+        &mut self,
+        ingress: PortId,
+        bytes: &'a [u8],
+    ) -> Result<PendingForward<'a>, BridgeError> {
+        let (classified, ingress_tagged, learn) = self.classify_learn(ingress, bytes)?;
+        let plan = self.make_plan(&classified)?;
+        Ok(PendingForward {
+            ingress,
+            bytes,
+            ingress_tagged,
+            classified,
+            learn,
+            plan,
+        })
+    }
+
+    /// Alias for [`Bridge::plan_forward`].
+    pub fn plan_frame<'a>(
+        &mut self,
+        ingress: PortId,
+        bytes: &'a [u8],
+    ) -> Result<PendingForward<'a>, BridgeError> {
+        self.plan_forward(ingress, bytes)
+    }
+
+    /// Alias for [`Bridge::plan_forward`].
+    pub fn prepare_frame<'a>(
+        &mut self,
+        ingress: PortId,
+        bytes: &'a [u8],
+    ) -> Result<PendingForward<'a>, BridgeError> {
+        self.plan_forward(ingress, bytes)
+    }
+
+    /// Materialize and deliver a previously generated pending plan.
+    ///
+    /// Fails with [`BridgeError::PlanInvalidated`] when a configuration commit
+    /// superseded the plan's generation before it was sent.
+    pub fn send_prepared(
+        &mut self,
+        pending: PendingForward<'_>,
+    ) -> Result<ForwardReceipt, BridgeError> {
+        if self.planner.is_plan_invalidated(pending.plan.decision_id) {
+            let committed = self
+                .planner
+                .invalidated_by_generation(pending.plan.decision_id)
+                .unwrap_or(0);
+            return Err(BridgeError::PlanInvalidated {
+                decision_id: pending.plan.decision_id,
+                planned_generation: pending.plan.port_generation,
+                committed_generation: committed,
+            });
+        }
+        self.complete_receipt(
+            pending.ingress,
+            pending.bytes,
+            pending.ingress_tagged,
+            pending.classified,
+            pending.learn,
+            pending.plan,
+        )
+    }
+
+    /// Alias for [`Bridge::send_prepared`].
+    pub fn send_pending(
+        &mut self,
+        pending: PendingForward<'_>,
+    ) -> Result<ForwardReceipt, BridgeError> {
+        self.send_prepared(pending)
+    }
+
+    /// Alias for [`Bridge::send_prepared`].
+    pub fn submit_prepared(
+        &mut self,
+        pending: PendingForward<'_>,
+    ) -> Result<ForwardReceipt, BridgeError> {
+        self.send_prepared(pending)
+    }
+
+    // ------------------------------------------------------------------
+    // Atomic configuration generations (grouped access/trunk activation)
+    // ------------------------------------------------------------------
+
+    /// Status interface: reports the active (effective) generation and the
+    /// generation currently being prepared, if any.
+    pub fn generation_status(&self) -> GenerationStatus {
+        match &self.generation_tx {
+            Some(tx) => {
+                GenerationStatus::new(self.ports.generation(), Some(tx.target_generation()))
+            }
+            None => GenerationStatus::new(self.ports.generation(), None),
+        }
+    }
+
+    /// Alias for [`Bridge::generation_status`].
+    pub fn config_generation_status(&self) -> GenerationStatus {
+        self.generation_status()
+    }
+
+    /// Alias for [`Bridge::generation_status`].
+    pub fn port_generation_status(&self) -> GenerationStatus {
+        self.generation_status()
+    }
+
+    /// Alias for [`Bridge::generation_status`].
+    pub fn generation_state(&self) -> GenerationStatus {
+        self.generation_status()
+    }
+
+    /// Alias for [`Bridge::generation_status`].
+    pub fn generation_info(&self) -> GenerationStatus {
+        self.generation_status()
+    }
+
+    /// Alias for [`Bridge::generation_status`].
+    pub fn generation_overview(&self) -> GenerationStatus {
+        self.generation_status()
+    }
+
+    /// Alias for [`Bridge::generation_status`].
+    pub fn config_status(&self) -> GenerationStatus {
+        self.generation_status()
+    }
+
+    /// Alias for [`Bridge::generation_status`].
+    pub fn status(&self) -> GenerationStatus {
+        self.generation_status()
+    }
+
+    /// Open a grouped configuration generation and reserve its preparing
+    /// generation id (`active + 1`). Idempotent: an already open preparation
+    /// returns its existing target.
+    pub fn begin_port_generation(&mut self) -> Result<u64, BridgeError> {
+        if let Some(tx) = &self.generation_tx {
+            return Ok(tx.target_generation());
+        }
+        let tx = GenerationPreparation::open(&self.ports);
+        let target = tx.target_generation();
+        self.generation_tx = Some(tx);
+        Ok(target)
+    }
+
+    /// Alias for [`Bridge::begin_port_generation`].
+    pub fn begin_config_generation(&mut self) -> Result<u64, BridgeError> {
+        self.begin_port_generation()
+    }
+
+    /// Alias for [`Bridge::begin_port_generation`].
+    pub fn prepare_port_generation(&mut self) -> Result<u64, BridgeError> {
+        self.begin_port_generation()
+    }
+
+    /// Alias for [`Bridge::begin_port_generation`].
+    pub fn prepare_config_generation(&mut self) -> Result<u64, BridgeError> {
+        self.begin_port_generation()
+    }
+
+    /// Alias for [`Bridge::begin_port_generation`].
+    pub fn begin_generation(&mut self) -> Result<u64, BridgeError> {
+        self.begin_port_generation()
+    }
+
+    /// Alias for [`Bridge::begin_port_generation`].
+    pub fn prepare_generation(&mut self) -> Result<u64, BridgeError> {
+        self.begin_port_generation()
+    }
+
+    /// Alias for [`Bridge::begin_port_generation`].
+    pub fn start_generation(&mut self) -> Result<u64, BridgeError> {
+        self.begin_port_generation()
+    }
+
+    /// Open a standalone transaction object backed by a private candidate
+    /// table. The Bridge's stateful preparation slot must be idle.
+    pub fn open_generation_transaction(&mut self) -> Result<GenerationPreparation, BridgeError> {
+        if self.generation_tx.is_some() {
+            return Err(BridgeError::Generation(
+                GenerationError::PreparationInProgress,
+            ));
+        }
+        Ok(GenerationPreparation::open(&self.ports))
+    }
+
+    /// Alias for [`Bridge::open_generation_transaction`]: a builder-style
+    /// preparation whose `add_access`/`add_trunk`/`stage_put` methods stage the
+    /// group and which is committed with [`Bridge::commit_transaction`].
+    pub fn generation_builder(&mut self) -> Result<GenerationPreparation, BridgeError> {
+        self.open_generation_transaction()
+    }
+
+    /// Alias for [`Bridge::open_generation_transaction`].
+    pub fn prepare_transaction(&mut self) -> Result<GenerationPreparation, BridgeError> {
+        self.open_generation_transaction()
+    }
+
+    /// Consume and return the explicit plan-invalidation ledger.
+    pub fn drain_invalidated_plans(&mut self) -> Vec<u64> {
+        self.planner.drain_invalidated()
+    }
+
+    /// Ensure a stateful preparation exists (staging may start without an
+    /// explicit begin).
+    fn ensure_generation_tx(&mut self) -> &mut GenerationPreparation {
+        if self.generation_tx.is_none() {
+            self.generation_tx = Some(GenerationPreparation::open(&self.ports));
+        }
+        self.generation_tx.as_mut().expect("generation tx")
+    }
+
+    /// Stage a complete port configuration into the open generation.
+    ///
+    /// The active table is not modified; validation and revision checks run
+    /// against the candidate so a bad group fails before commit. Port
+    /// validation errors are surfaced as [`BridgeError::Port`], matching
+    /// [`Bridge::apply_port`].
+    pub fn stage_port_config(&mut self, config: PortConfig) -> Result<(), BridgeError> {
+        let tx = self.ensure_generation_tx();
+        match tx.stage_put(config) {
+            Ok(()) => Ok(()),
+            Err(GenerationError::Port(error)) => Err(BridgeError::Port(error)),
+            Err(error) => Err(BridgeError::Generation(error)),
+        }
+    }
+
+    /// Alias for [`Bridge::stage_port_config`].
+    pub fn stage_port(&mut self, config: PortConfig) -> Result<(), BridgeError> {
+        self.stage_port_config(config)
+    }
+
+    /// Alias for [`Bridge::stage_port_config`].
+    pub fn stage_config(&mut self, config: PortConfig) -> Result<(), BridgeError> {
+        self.stage_port_config(config)
+    }
+
+    /// Alias for [`Bridge::stage_port_config`].
+    pub fn add_port_config(&mut self, config: PortConfig) -> Result<(), BridgeError> {
+        self.stage_port_config(config)
+    }
+
+    /// Stage an access port mode. The port revision is advanced automatically
+    /// from the candidate's current revision so a mode change is accepted under
+    /// the optimistic revision contract.
+    pub fn stage_access(
+        &mut self,
+        id: PortId,
+        name: impl Into<String>,
+        vlan: VlanId,
+    ) -> Result<(), BridgeError> {
+        let mut config = PortConfig::access(id, name, vlan);
+        self.bump_staged_revision(&mut config);
+        self.stage_port_config(config)
+    }
+
+    /// Alias for [`Bridge::stage_access`].
+    pub fn prepare_access(
+        &mut self,
+        id: PortId,
+        name: impl Into<String>,
+        vlan: VlanId,
+    ) -> Result<(), BridgeError> {
+        self.stage_access(id, name, vlan)
+    }
+
+    /// Alias for [`Bridge::stage_access`].
+    pub fn stage_access_port(
+        &mut self,
+        id: PortId,
+        name: impl Into<String>,
+        vlan: VlanId,
+    ) -> Result<(), BridgeError> {
+        self.stage_access(id, name, vlan)
+    }
+
+    /// Stage a trunk port mode. The port revision is advanced automatically
+    /// from the candidate's current revision.
+    pub fn stage_trunk(
+        &mut self,
+        id: PortId,
+        name: impl Into<String>,
+        allowed: impl IntoIterator<Item = VlanId>,
+        native: Option<VlanId>,
+    ) -> Result<(), BridgeError> {
+        let mut config = PortConfig::trunk(id, name, allowed, native).map_err(BridgeError::Port)?;
+        self.bump_staged_revision(&mut config);
+        self.stage_port_config(config)
+    }
+
+    /// Alias for [`Bridge::stage_trunk`].
+    pub fn prepare_trunk(
+        &mut self,
+        id: PortId,
+        name: impl Into<String>,
+        allowed: impl IntoIterator<Item = VlanId>,
+        native: Option<VlanId>,
+    ) -> Result<(), BridgeError> {
+        self.stage_trunk(id, name, allowed, native)
+    }
+
+    /// Alias for [`Bridge::stage_trunk`].
+    pub fn stage_trunk_port(
+        &mut self,
+        id: PortId,
+        name: impl Into<String>,
+        allowed: impl IntoIterator<Item = VlanId>,
+        native: Option<VlanId>,
+    ) -> Result<(), BridgeError> {
+        self.stage_trunk(id, name, allowed, native)
+    }
+
+    /// Stage a guarded port removal using an explicit expected revision.
+    pub fn stage_remove(&mut self, id: PortId, expected_revision: u64) -> Result<(), BridgeError> {
+        let tx = self.ensure_generation_tx();
+        match tx.stage_delete(id, expected_revision) {
+            Ok(()) => Ok(()),
+            Err(GenerationError::Port(error)) => Err(BridgeError::Port(error)),
+            Err(error) => Err(BridgeError::Generation(error)),
+        }
+    }
+
+    /// Stage removal of a port, taking the expected revision from the
+    /// candidate's current configuration.
+    pub fn stage_remove_port(&mut self, id: PortId) -> Result<(), BridgeError> {
+        let revision = {
+            let tx = self.ensure_generation_tx();
+            tx.candidate()
+                .get(id)
+                .map(|port| port.revision)
+                .ok_or(BridgeError::Port(PortError::UnknownPort(id)))?
+        };
+        self.stage_remove(id, revision)
+    }
+
+    /// Advance a convenience-built config's revision past the candidate's
+    /// current revision for the same port, creating the preparation if needed.
+    fn bump_staged_revision(&mut self, config: &mut PortConfig) {
+        let tx = self.ensure_generation_tx();
+        if let Some(current) = tx.candidate().get(config.id) {
+            if config.revision <= current.revision {
+                config.revision = current.revision.saturating_add(1);
+            }
+        }
+    }
+
+    /// Commit the open stateful generation: atomically swap the candidate
+    /// table into effect, run the port/FDB/topology side effects of the group
+    /// and explicitly invalidate outstanding plans bound to the old generation.
+    pub fn commit_port_generation(&mut self) -> Result<GenerationCommitReceipt, BridgeError> {
+        let tx = self
+            .generation_tx
+            .take()
+            .ok_or(BridgeError::Generation(GenerationError::NoPreparation))?;
+        self.commit_preparation(tx)
+    }
+
+    /// Alias for [`Bridge::commit_port_generation`].
+    pub fn commit_config_generation(&mut self) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.commit_port_generation()
+    }
+
+    /// Alias for [`Bridge::commit_port_generation`].
+    pub fn commit_generation(&mut self) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.commit_port_generation()
+    }
+
+    /// Alias for [`Bridge::commit_port_generation`].
+    pub fn commit(&mut self) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.commit_port_generation()
+    }
+
+    /// Commit a standalone transaction object produced by
+    /// [`Bridge::open_generation_transaction`].
+    pub fn commit_preparation(
+        &mut self,
+        preparation: GenerationPreparation,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        let previous_generation = self.ports.generation();
+        let (candidate, mutations) = preparation.into_parts();
+        let new_generation = candidate.generation();
+
+        // The single atomic switch: every subsequent classification, plan and
+        // encoding observes the complete new generation.
+        let previous_table = std::mem::replace(&mut self.ports, candidate);
+
+        let mut changed_ports = Vec::new();
+        for mutation in &mutations {
+            let id = mutation.port_id();
+            changed_ports.push(id);
+            match mutation {
+                PortMutation::Put(config) => {
+                    let mode_or_admin_changed = previous_table.get(id).is_none_or(|old| {
+                        old.mode != config.mode || old.admin_up != config.admin_up
+                    });
+                    self.topology.ensure_forwarding(id);
+                    if mode_or_admin_changed {
+                        self.fdb.invalidate_port(id, true);
+                    }
+                }
+                PortMutation::Delete { .. } => {
+                    self.fdb.invalidate_port(id, false);
+                    let epoch = self.topology.applied_epoch().saturating_add(1).max(1);
+                    let _ = self.topology.apply(TopologyEvent {
+                        port: id,
+                        role: PortRole::Disabled,
+                        state: PortState::Down,
+                        epoch,
+                        reason: "port-removed-by-generation".into(),
+                    });
+                }
+            }
+        }
+        changed_ports.sort();
+        changed_ports.dedup();
+
+        // Every decision bound to the superseded generation is now stale.
+        let superseded_decisions = self.planner.decisions_for_generation(previous_generation);
+        // Explicitly invalidate plans generated under the old generation that
+        // were never materialized/sent.
+        let invalidated_decisions = self
+            .planner
+            .invalidate_generation(previous_generation, new_generation);
+
+        let status = GenerationStatus::new(self.ports.generation(), None);
+        let receipt = GenerationCommitReceipt {
+            generation: new_generation,
+            previous_generation,
+            status,
+            mutations,
+            changed_ports,
+            superseded_decisions,
+            invalidated_plans: invalidated_decisions.len(),
+            invalidated_decisions,
+        };
+        self.last_generation_commit = Some(receipt.clone());
+        Ok(receipt)
+    }
+
+    /// Alias for [`Bridge::commit_preparation`].
+    pub fn commit_transaction(
+        &mut self,
+        preparation: GenerationPreparation,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.commit_preparation(preparation)
+    }
+
+    /// Validate and commit a fully built batch in one call (no open
+    /// preparation required).
+    pub fn commit_generation_batch(
+        &mut self,
+        batch: ConfigGenerationBatch,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        if self.generation_tx.is_some() {
+            return Err(BridgeError::Generation(
+                GenerationError::PreparationInProgress,
+            ));
+        }
+        let candidate = batch
+            .apply_to(&self.ports)
+            .map_err(BridgeError::Generation)?;
+        let preparation = GenerationPreparation::from_parts(candidate, batch.into_mutations());
+        self.commit_preparation(preparation)
+    }
+
+    /// Alias for [`Bridge::commit_generation_batch`].
+    pub fn commit_batch(
+        &mut self,
+        batch: ConfigGenerationBatch,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.commit_generation_batch(batch)
+    }
+
+    /// Activate a complete group of port configurations as one generation.
+    ///
+    /// This is the one-call form of begin/stage/commit: revisions that are not
+    /// strictly newer than the candidate are advanced automatically so the group
+    /// can be supplied with the same constructors used by the scenario format.
+    pub fn apply_configuration_group(
+        &mut self,
+        configs: Vec<PortConfig>,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        // A one-call group supersedes any half-staged stateful preparation.
+        self.generation_tx = None;
+        let mut preparation = GenerationPreparation::open(&self.ports);
+        for mut config in configs {
+            if let Some(current) = preparation.candidate().get(config.id) {
+                if config.revision <= current.revision {
+                    config.revision = current.revision.saturating_add(1);
+                }
+            }
+            match preparation.stage_put(config) {
+                Ok(()) => {}
+                Err(GenerationError::Port(error)) => return Err(BridgeError::Port(error)),
+                Err(error) => return Err(BridgeError::Generation(error)),
+            }
+        }
+        self.commit_preparation(preparation)
+    }
+
+    /// Alias for [`Bridge::apply_configuration_group`].
+    pub fn apply_port_group(
+        &mut self,
+        configs: Vec<PortConfig>,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.apply_configuration_group(configs)
+    }
+
+    /// Alias for [`Bridge::apply_configuration_group`].
+    pub fn reconfigure_ports(
+        &mut self,
+        configs: Vec<PortConfig>,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.apply_configuration_group(configs)
+    }
+
+    /// Alias for [`Bridge::apply_configuration_group`].
+    pub fn update_port_group(
+        &mut self,
+        configs: Vec<PortConfig>,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.apply_configuration_group(configs)
+    }
+
+    /// Alias for [`Bridge::apply_configuration_group`].
+    pub fn apply_port_modes(
+        &mut self,
+        configs: Vec<PortConfig>,
+    ) -> Result<GenerationCommitReceipt, BridgeError> {
+        self.apply_configuration_group(configs)
+    }
+
+    /// Discard the open preparation without touching the active generation.
+    pub fn abort_port_generation(&mut self) -> Result<(), BridgeError> {
+        self.generation_tx
+            .take()
+            .ok_or(BridgeError::Generation(GenerationError::NoPreparation))?;
+        Ok(())
+    }
+
+    /// Alias for [`Bridge::abort_port_generation`].
+    pub fn abort_config_generation(&mut self) -> Result<(), BridgeError> {
+        self.abort_port_generation()
+    }
+
+    /// Alias for [`Bridge::abort_port_generation`].
+    pub fn abort_generation(&mut self) -> Result<(), BridgeError> {
+        self.abort_port_generation()
+    }
+
+    /// Alias for [`Bridge::abort_port_generation`].
+    pub fn cancel_generation(&mut self) -> Result<(), BridgeError> {
+        self.abort_port_generation()
+    }
+
+    /// Alias for [`Bridge::abort_port_generation`].
+    pub fn discard_generation(&mut self) -> Result<(), BridgeError> {
+        self.abort_port_generation()
     }
 
     pub fn snapshot_v1(&self) -> String {
@@ -444,6 +1130,12 @@ pub enum BridgeError {
     InvalidSnapshot(String),
     Scenario(String),
     Io(String),
+    Generation(GenerationError),
+    PlanInvalidated {
+        decision_id: u64,
+        planned_generation: u64,
+        committed_generation: u64,
+    },
 }
 impl Display for BridgeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -458,10 +1150,25 @@ impl Display for BridgeError {
             Self::InvalidSnapshot(m) => write!(f, "invalid bridge v1 snapshot: {m}"),
             Self::Scenario(m) => write!(f, "scenario failed: {m}"),
             Self::Io(m) => write!(f, "I/O failed: {m}"),
+            Self::Generation(e) => e.fmt(f),
+            Self::PlanInvalidated {
+                decision_id,
+                planned_generation,
+                committed_generation,
+            } => write!(
+                f,
+                "plan {decision_id} generated under generation {planned_generation} was invalidated by the commit to generation {committed_generation}; it must not be sent"
+            ),
         }
     }
 }
 impl Error for BridgeError {}
+
+impl From<GenerationError> for BridgeError {
+    fn from(error: GenerationError) -> Self {
+        Self::Generation(error)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -570,5 +1277,144 @@ mod tests {
         let restored = Bridge::restore_v1(BridgeConfig::default(), &snapshot, 100, 5).unwrap();
         assert_eq!(restored.ports().len(), 3);
         assert_eq!(restored.fdb().len(), 1);
+    }
+
+    fn broadcast_bytes() -> Vec<u8> {
+        EthernetFrame::new(MacAddr::BROADCAST, mac(1), None, 0x800, vec![1])
+            .unwrap()
+            .encode(false)
+            .unwrap()
+    }
+
+    #[test]
+    fn generation_group_switches_atomically_and_invalidates_old_plan() {
+        let mut b = bridge();
+        let raw = broadcast_bytes();
+
+        // Complete old generation: access VLAN 10 -> access p2 untagged, trunk p3 tagged 10.
+        let old = b.process(p(1), &raw).unwrap();
+        assert_eq!(
+            old.outputs.iter().map(|o| o.port).collect::<Vec<_>>(),
+            vec![p(2), p(3)]
+        );
+        assert_eq!(
+            old.outputs
+                .iter()
+                .find(|o| o.port == p(3))
+                .unwrap()
+                .frame
+                .tag
+                .unwrap()
+                .vid,
+            10
+        );
+        assert_eq!(b.generation(), 3);
+
+        // Prepare the group: status exposes preparing=4 alongside active=3.
+        assert_eq!(b.begin_port_generation().unwrap(), 4);
+        assert_eq!(b.generation_status(), GenerationStatus::new(3, Some(4)));
+        b.stage_access(p(1), "a", v(20)).unwrap();
+        b.stage_access(p(2), "b", v(20)).unwrap();
+
+        // Mid-staging frame still sees the complete old rules (no mixed group).
+        let mid = b.process(p(1), &raw).unwrap();
+        assert_eq!(
+            mid.outputs.iter().map(|o| o.port).collect::<Vec<_>>(),
+            vec![p(2), p(3)]
+        );
+        assert_eq!(
+            mid.outputs
+                .iter()
+                .find(|o| o.port == p(3))
+                .unwrap()
+                .frame
+                .tag
+                .unwrap()
+                .vid,
+            10
+        );
+
+        // A plan generated under gen 3 but not sent yet.
+        let pending = b.plan_forward(p(1), &raw).unwrap();
+        let pending_id = pending.decision_id();
+        assert_eq!(pending.generation(), 3);
+        assert!(b.is_plan_valid(pending_id));
+
+        // Finish the group (trunk now native VLAN 20) and commit once.
+        b.stage_trunk(p(3), "t", [v(20)], Some(v(20))).unwrap();
+        let receipt = b.commit_port_generation().unwrap();
+        assert_eq!(receipt.previous_generation, 3);
+        assert_eq!(receipt.generation, 4);
+        assert_eq!(receipt.status, GenerationStatus::new(4, None));
+        assert_eq!(receipt.invalidated_decisions, vec![pending_id]);
+        // The two earlier process() decisions (already materialized) plus the
+        // pending one were all bound to generation 3.
+        assert_eq!(receipt.superseded_decisions, vec![1, 2, pending_id]);
+        assert_eq!(b.superseded_plan_decisions(), vec![1, 2, pending_id]);
+        assert_eq!(b.generation_status(), GenerationStatus::new(4, None));
+        assert_eq!(b.last_generation_commit().unwrap().generation, 4);
+        assert!(!b.is_plan_valid(pending_id));
+
+        // The old pending plan is explicitly rejected on send.
+        assert!(matches!(
+            b.send_prepared(pending),
+            Err(BridgeError::PlanInvalidated { .. })
+        ));
+
+        // First frame after commit uses the new generation on every port:
+        // p2 access VLAN20 untagged and p3 trunk native VLAN20 untagged.
+        let first = b.process(p(1), &raw).unwrap();
+        assert_eq!(first.plan.port_generation, 4);
+        assert_eq!(
+            first.outputs.iter().map(|o| o.port).collect::<Vec<_>>(),
+            vec![p(2), p(3)]
+        );
+        for out in &first.outputs {
+            assert_eq!(out.frame.tag, None, "port {} must be untagged", out.port);
+        }
+    }
+
+    #[test]
+    fn aborting_preparation_preserves_active_generation() {
+        let mut b = bridge();
+        let raw = broadcast_bytes();
+        b.begin_generation().unwrap();
+        b.stage_access(p(1), "a", v(99)).unwrap();
+        assert_eq!(b.generation_status(), GenerationStatus::new(3, Some(4)));
+        b.abort_generation().unwrap();
+        assert_eq!(b.generation_status(), GenerationStatus::new(3, None));
+        let r = b.process(p(1), &raw).unwrap();
+        assert_eq!(
+            r.outputs.iter().map(|o| o.port).collect::<Vec<_>>(),
+            vec![p(2), p(3)]
+        );
+        assert_eq!(r.outputs[1].frame.tag.unwrap().vid, 10);
+        assert!(matches!(
+            b.commit_generation(),
+            Err(BridgeError::Generation(
+                crate::generation::GenerationError::NoPreparation
+            ))
+        ));
+    }
+
+    #[test]
+    fn one_call_group_from_empty_advances_generation_once() {
+        let mut b = Bridge::new(BridgeConfig::default()).unwrap();
+        let receipt = b
+            .apply_configuration_group(vec![
+                PortConfig::access(p(1), "a", v(10)),
+                PortConfig::access(p(2), "b", v(10)),
+                PortConfig::trunk(p(3), "t", [v(10), v(20)], None).unwrap(),
+            ])
+            .unwrap();
+        assert_eq!(receipt.generation, 1);
+        assert_eq!(receipt.previous_generation, 0);
+        assert_eq!(b.generation_status(), GenerationStatus::new(1, None));
+        let r = b.process(p(1), &broadcast_bytes()).unwrap();
+        assert_eq!(
+            r.outputs.iter().map(|o| o.port).collect::<Vec<_>>(),
+            vec![p(2), p(3)]
+        );
+        assert_eq!(r.outputs[1].frame.tag.unwrap().vid, 10);
     }
 }
