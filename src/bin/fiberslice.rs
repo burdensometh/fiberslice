@@ -55,14 +55,38 @@ fn run() -> Result<(), BridgeError> {
                     .parse()
                     .map_err(|_| BridgeError::Scenario("invalid downtime".into()))?,
             )?;
+            let mirror = bridge.read_mirror();
             println!(
-                "restored tick={} ports={} fdb={} topology_epoch={} capture_sequence={}",
+                "restored tick={} ports={} fdb={} topology_epoch={} capture_sequence={} egress_receipt_seq={} \
+                 mirror_records={} loss_intervals={} lost_samples={} rule_revisions={}",
                 bridge.tick(),
                 bridge.ports().len(),
                 bridge.fdb().len(),
                 bridge.topology().applied_epoch(),
-                bridge.capture().sequence()
+                bridge.capture().sequence(),
+                bridge.egress_receipt_sequence(),
+                mirror.records.len(),
+                mirror.loss_intervals.len(),
+                mirror.lost_sample_count(),
+                mirror.rule_revisions.len()
             );
+            print_mirror(&mirror);
+            Ok(())
+        }
+        [command, path] if command == "mirror" || command == "mirror-read" => {
+            let snapshot = fs::read_to_string(path).map_err(|e| BridgeError::Io(e.to_string()))?;
+            let bridge = Bridge::restore_v1(Default::default(), &snapshot, 1000, 0)?;
+            let mirror = bridge.read_mirror();
+            println!(
+                "mirror sequence={} records={} loss_intervals={} lost_samples={} rule_revisions={} egress_receipt_seq={}",
+                bridge.capture().sequence(),
+                mirror.records.len(),
+                mirror.loss_intervals.len(),
+                mirror.lost_sample_count(),
+                mirror.rule_revisions.len(),
+                bridge.egress_receipt_sequence()
+            );
+            print_mirror(&mirror);
             Ok(())
         }
         [command] if command == "workload" => workload(WorkloadConfig::default()),
@@ -79,9 +103,50 @@ fn run() -> Result<(), BridgeError> {
                 .map_err(|_| BridgeError::Scenario("invalid lookups".into()))?,
         }),
         _ => {
-            println!("FiberSlice VLAN bridge lab\n\nusage:\n  fiberslice demo\n  fiberslice loopback-demo\n  fiberslice scenario <file>\n  fiberslice snapshot-demo <file>\n  fiberslice restore <file> <downtime_ticks>\n  fiberslice workload [ports fdb_entries lookups]");
+            println!("FiberSlice VLAN bridge lab\n\nusage:\n  fiberslice demo\n  fiberslice loopback-demo\n  fiberslice scenario <file>\n  fiberslice snapshot-demo <file>\n  fiberslice restore <file> <downtime_ticks>\n  fiberslice mirror <snapshot-file>\n  fiberslice workload [ports fdb_entries lookups]");
             Ok(())
         }
+    }
+}
+
+fn print_mirror(mirror: &fiberslice::MirrorView) {
+    for interval in &mirror.loss_intervals {
+        println!(
+            "loss interval={}-{} missing={}",
+            interval.start,
+            interval.end,
+            interval.count()
+        );
+    }
+    for revision in &mirror.rule_revisions {
+        for rule in &revision.rules {
+            println!(
+                "rule revision={} id={} enabled={} point={} port={} vlan={} sample_every={}",
+                revision.revision,
+                rule.id,
+                rule.enabled as u8,
+                rule.point.code(),
+                rule.port
+                    .map_or_else(|| "-".to_string(), |p| p.get().to_string()),
+                rule.vlan
+                    .map_or_else(|| "-".to_string(), |v| v.get().to_string()),
+                rule.sample_every
+            );
+        }
+    }
+    for record in &mirror.records {
+        println!(
+            "record sequence={} rule={} decision={} point={} port={} vlan={} tick={} tagged={} bytes={}",
+            record.sequence,
+            record.rule_id,
+            record.decision_id,
+            record.point.code(),
+            record.port,
+            record.vlan,
+            record.tick,
+            record.tagged as u8,
+            record.hex()
+        );
     }
 }
 
@@ -155,10 +220,31 @@ fn demo(loopback: bool) -> Result<(), BridgeError> {
             );
         }
     }
+    for egress_receipt in &receipt.egress_receipts {
+        println!(
+            "egress-receipt id={} decision={} port={} tagged={} wire_bytes={} capture={:?}",
+            egress_receipt.receipt_id,
+            egress_receipt.decision_id,
+            egress_receipt.port,
+            egress_receipt.tagged as u8,
+            egress_receipt.wire_bytes,
+            egress_receipt.capture
+        );
+    }
+    let mirror = bridge.read_mirror();
     println!(
-        "capture records={} dropped={}",
+        "mirror records={} loss_intervals={:?} lost_samples={} rule_revisions={} sequence={}",
+        mirror.records.len(),
+        mirror.loss_intervals,
+        mirror.lost_sample_count(),
+        mirror.rule_revisions.len(),
+        bridge.capture().sequence()
+    );
+    println!(
+        "capture records={} dropped_capacity={} dropped_oversize={}",
         bridge.capture().records().count(),
-        bridge.capture().stats().dropped_capacity
+        bridge.capture().stats().dropped_capacity,
+        bridge.capture().stats().dropped_oversize
     );
     Ok(())
 }

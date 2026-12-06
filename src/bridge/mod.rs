@@ -7,7 +7,7 @@ pub use scenario::{run_scenario, ScenarioEvent, ScenarioReport};
 pub use workload::{run_workload, WorkloadConfig, WorkloadReport};
 
 use crate::capture::{
-    CaptureError, CaptureRule, Observation, ObservationPoint, ObserveResult, Recorder,
+    CaptureError, CaptureRule, MirrorView, Observation, ObservationPoint, ObserveResult, Recorder,
 };
 use crate::codec::{decode, CodecError, VlanId};
 use crate::fdb::{AgeReceipt, FdbError, ForwardingDatabase, LearnReceipt, LearningPolicy};
@@ -38,6 +38,33 @@ impl Default for BridgeConfig {
     }
 }
 
+/// Independent send receipt for one successfully materialized egress.
+///
+/// Every output of a committed `process` transaction gets exactly one receipt
+/// with a bridge-monotonic `receipt_id`. Mirror capture losses never suppress
+/// or merge these receipts: production forwarding commits first and each
+/// egress is accounted separately.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressSendReceipt {
+    /// Bridge-wide monotonic receipt ordinal; never reused, including across
+    /// snapshot restore.
+    pub receipt_id: u64,
+    pub decision_id: u64,
+    pub tick: u64,
+    pub port: PortId,
+    pub vlan: VlanId,
+    pub tagged: bool,
+    /// Wire bytes handed to this egress (after tag rewrite and padding).
+    pub wire_bytes: usize,
+    /// The independent mirror/capture outcome for this egress observation.
+    pub capture: ObserveResult,
+}
+
+/// Alternative vocabulary for [`EgressSendReceipt`].
+pub type EgressReceipt = EgressSendReceipt;
+/// Alternative vocabulary for [`EgressSendReceipt`].
+pub type SendReceipt = EgressSendReceipt;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForwardReceipt {
     pub tick: u64,
@@ -49,7 +76,21 @@ pub struct ForwardReceipt {
     pub outputs: Vec<WireEgress>,
     pub ingress_capture: ObserveResult,
     pub egress_captures: Vec<(PortId, ObserveResult)>,
+    /// One independent send receipt per successful egress, in `outputs` order.
+    pub egress_receipts: Vec<EgressSendReceipt>,
     pub encoded_bytes: usize,
+}
+impl ForwardReceipt {
+    /// The per-egress send receipts under the `send_receipts` vocabulary.
+    pub fn send_receipts(&self) -> &[EgressSendReceipt] {
+        &self.egress_receipts
+    }
+    /// Looks up the independent receipt for one egress port.
+    pub fn egress_receipt_for(&self, port: PortId) -> Option<&EgressSendReceipt> {
+        self.egress_receipts
+            .iter()
+            .find(|receipt| receipt.port == port)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +102,7 @@ pub struct Bridge {
     topology: Topology,
     capture: Recorder,
     planner: Planner,
+    egress_receipt_seq: u64,
     last_receipt: Option<ForwardReceipt>,
 }
 
@@ -77,6 +119,7 @@ impl Bridge {
             topology: Topology::new(),
             capture,
             planner: Planner::new(),
+            egress_receipt_seq: 0,
             last_receipt: None,
         })
     }
@@ -95,8 +138,50 @@ impl Bridge {
     pub fn capture(&self) -> &Recorder {
         &self.capture
     }
+    /// Monotonic high-water mark of per-egress send receipt ids. Restored
+    /// snapshots continue above this value so receipt ids are never reused.
+    pub fn egress_receipt_sequence(&self) -> u64 {
+        self.egress_receipt_seq
+    }
     pub fn last_receipt(&self) -> Option<&ForwardReceipt> {
         self.last_receipt.as_ref()
+    }
+    /// Simultaneous mirror read: retained records, contiguous loss intervals
+    /// and rule revisions. Capture pressure never changes forwarding state.
+    pub fn read_mirror(&self) -> MirrorView {
+        self.capture.mirror_view()
+    }
+    /// Alias for [`Bridge::read_mirror`].
+    pub fn mirror_view(&self) -> MirrorView {
+        self.capture.mirror_view()
+    }
+    /// Alias for [`Bridge::read_mirror`].
+    pub fn mirror_snapshot(&self) -> MirrorView {
+        self.capture.mirror_view()
+    }
+    /// Alias for [`Bridge::read_mirror`].
+    pub fn mirror_report(&self) -> MirrorView {
+        self.capture.mirror_view()
+    }
+    /// Alias for [`Bridge::read_mirror`].
+    pub fn mirror(&self) -> MirrorView {
+        self.capture.mirror_view()
+    }
+    /// Alias for [`Bridge::read_mirror`] under the `mirror_read` name.
+    pub fn mirror_read(&self) -> MirrorView {
+        self.capture.mirror_view()
+    }
+    /// Convenience accessor for the contiguous loss intervals.
+    pub fn loss_intervals(&self) -> &[crate::capture::LossInterval] {
+        self.capture.loss_intervals()
+    }
+    /// Convenience accessor for the loss intervals under the range vocabulary.
+    pub fn loss_ranges(&self) -> &[crate::capture::LossInterval] {
+        self.capture.loss_ranges()
+    }
+    /// Convenience accessor for the rule revision history.
+    pub fn rule_revisions(&self) -> &[crate::capture::RuleRevision] {
+        self.capture.rule_revisions()
     }
     pub fn replace_capture_rules(&mut self, rules: Vec<CaptureRule>) -> Result<(), BridgeError> {
         self.capture
@@ -216,6 +301,7 @@ impl Bridge {
             )
             .map_err(BridgeError::Forward)?;
         let mut egress_captures = Vec::new();
+        let mut egress_receipts = Vec::new();
         for output in &outputs {
             let result = self.capture.observe(Observation {
                 decision_id: plan.decision_id,
@@ -226,7 +312,21 @@ impl Bridge {
                 tagged: output.frame.tag.is_some(),
                 bytes: &output.bytes,
             });
-            egress_captures.push((output.port, result));
+            egress_captures.push((output.port, result.clone()));
+            // Production egress is committed independently of the mirror
+            // outcome: each successful output gets its own send receipt with a
+            // fresh monotonic id, even when its capture sample is dropped.
+            self.egress_receipt_seq = self.egress_receipt_seq.saturating_add(1);
+            egress_receipts.push(EgressSendReceipt {
+                receipt_id: self.egress_receipt_seq,
+                decision_id: plan.decision_id,
+                tick: self.tick,
+                port: output.port,
+                vlan: classified.vlan,
+                tagged: output.frame.tag.is_some(),
+                wire_bytes: output.bytes.len(),
+                capture: result,
+            });
         }
         let receipt = ForwardReceipt {
             tick: self.tick,
@@ -238,6 +338,7 @@ impl Bridge {
             outputs,
             ingress_capture,
             egress_captures,
+            egress_receipts,
             encoded_bytes,
         };
         self.last_receipt = Some(receipt.clone());
@@ -246,10 +347,11 @@ impl Bridge {
 
     pub fn snapshot_v1(&self) -> String {
         let mut out = format!(
-            "fiberslice-bridge-v1 tick={} decision={} pad={}\n",
+            "fiberslice-bridge-v1 tick={} decision={} pad={} egress_receipt_seq={}\n",
             self.tick,
             self.planner.next_decision_id().saturating_sub(1),
-            self.config.pad_to_minimum as u8
+            self.config.pad_to_minimum as u8,
+            self.egress_receipt_seq
         );
         out.push_str("[ports]\n");
         out.push_str(&format!("generation={}\n", self.ports.generation()));
@@ -266,9 +368,19 @@ impl Bridge {
         out.push_str("[topology]\n");
         out.push_str(&self.topology.snapshot_v1());
         out.push_str("[capture]\n");
-        out.push_str(&self.capture.snapshot_cursor_v1());
+        out.push_str(&self.capture.snapshot_mirror());
         out.push_str("[end]\n");
         out
+    }
+
+    /// Extended bridge snapshot entry point. The body is identical to
+    /// [`Bridge::snapshot_v1`] (the v1 text family is a strict superset that
+    /// now carries loss intervals, rule revisions and retained records); the
+    /// header tag is `fiberslice-bridge-v2` for callers that want to opt into
+    /// the extended mirror state explicitly.
+    pub fn snapshot_v2(&self) -> String {
+        self.snapshot_v1()
+            .replacen("fiberslice-bridge-v1 ", "fiberslice-bridge-v2 ", 1)
     }
 
     pub fn restore_v1(
@@ -277,38 +389,81 @@ impl Bridge {
         restored_now: u64,
         downtime: u64,
     ) -> Result<Self, BridgeError> {
-        let sections = split_sections(snapshot)?;
-        let header = sections
-            .get("header")
-            .ok_or_else(|| BridgeError::InvalidSnapshot("missing header".into()))?;
-        let fields = parse_header(header.trim(), "fiberslice-bridge-v1")?;
-        let old_tick: num::U64 = num::U64::parse(req(&fields, "tick")?)?;
-        let decision: num::U64 = num::U64::parse(req(&fields, "decision")?)?;
-        let mut bridge = Self::new(config.clone())?;
-        bridge.tick = restored_now.max(old_tick.0.saturating_add(downtime));
-        bridge.planner.restore_cursor(decision.0);
-        let ports = sections
-            .get("ports")
-            .ok_or_else(|| BridgeError::InvalidSnapshot("missing ports".into()))?;
-        restore_ports(&mut bridge, ports)?;
-        let fdb = sections
-            .get("fdb")
-            .ok_or_else(|| BridgeError::InvalidSnapshot("missing fdb".into()))?;
-        bridge.fdb =
-            ForwardingDatabase::restore_v1(fdb, bridge.tick, downtime).map_err(BridgeError::Fdb)?;
-        let topology = sections
-            .get("topology")
-            .ok_or_else(|| BridgeError::InvalidSnapshot("missing topology".into()))?;
-        bridge.topology = Topology::restore_v1(topology).map_err(BridgeError::Topology)?;
-        let capture = sections
-            .get("capture")
-            .ok_or_else(|| BridgeError::InvalidSnapshot("missing capture".into()))?;
-        bridge
-            .capture
-            .restore_cursor_v1(capture.trim())
-            .map_err(BridgeError::Capture)?;
-        Ok(bridge)
+        restore_snapshot(
+            config,
+            snapshot,
+            restored_now,
+            downtime,
+            "fiberslice-bridge-v1",
+        )
     }
+
+    /// Restores a [`Bridge::snapshot_v2`] snapshot (also accepts v1 snapshots,
+    /// since the v1 text family is a strict superset of the original cursor
+    /// format).
+    pub fn restore_v2(
+        config: BridgeConfig,
+        snapshot: &str,
+        restored_now: u64,
+        downtime: u64,
+    ) -> Result<Self, BridgeError> {
+        restore_snapshot(
+            config,
+            snapshot,
+            restored_now,
+            downtime,
+            "fiberslice-bridge-v2",
+        )
+    }
+}
+
+fn restore_snapshot(
+    config: BridgeConfig,
+    snapshot: &str,
+    restored_now: u64,
+    downtime: u64,
+    expected_header: &str,
+) -> Result<Bridge, BridgeError> {
+    let sections = split_sections(snapshot)?;
+    let header = sections
+        .get("header")
+        .ok_or_else(|| BridgeError::InvalidSnapshot("missing header".into()))?;
+    // Accept the requested family tag, and always accept the other v1/v2 tag:
+    // the two formats share every field and the extended capture block.
+    let fields = parse_header(header.trim(), expected_header)
+        .or_else(|_| parse_header(header.trim(), "fiberslice-bridge-v1"))
+        .or_else(|_| parse_header(header.trim(), "fiberslice-bridge-v2"))?;
+    let old_tick: num::U64 = num::U64::parse(req(&fields, "tick")?)?;
+    let decision: num::U64 = num::U64::parse(req(&fields, "decision")?)?;
+    let egress_receipt_seq = fields
+        .get("egress_receipt_seq")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut bridge = Bridge::new(config.clone())?;
+    bridge.tick = restored_now.max(old_tick.0.saturating_add(downtime));
+    bridge.planner.restore_cursor(decision.0);
+    bridge.egress_receipt_seq = egress_receipt_seq;
+    let ports = sections
+        .get("ports")
+        .ok_or_else(|| BridgeError::InvalidSnapshot("missing ports".into()))?;
+    restore_ports(&mut bridge, ports)?;
+    let fdb = sections
+        .get("fdb")
+        .ok_or_else(|| BridgeError::InvalidSnapshot("missing fdb".into()))?;
+    bridge.fdb =
+        ForwardingDatabase::restore_v1(fdb, bridge.tick, downtime).map_err(BridgeError::Fdb)?;
+    let topology = sections
+        .get("topology")
+        .ok_or_else(|| BridgeError::InvalidSnapshot("missing topology".into()))?;
+    bridge.topology = Topology::restore_v1(topology).map_err(BridgeError::Topology)?;
+    let capture = sections
+        .get("capture")
+        .ok_or_else(|| BridgeError::InvalidSnapshot("missing capture".into()))?;
+    bridge
+        .capture
+        .restore_cursor_v1(capture.trim())
+        .map_err(BridgeError::Capture)?;
+    Ok(bridge)
 }
 
 fn restore_ports(bridge: &mut Bridge, value: &str) -> Result<(), BridgeError> {
