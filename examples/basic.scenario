@@ -7,6 +7,12 @@ trunk 3 uplink 10,20 -
 capture-all 1 1
 # Ethernet broadcast from 02:00:00:00:00:01 with EtherType 0x88b5.
 frame 1 ffffffffffff02000000000188b56669626572736c696365
+# Legacy shorthand: a one-port wave, applied and committed immediately.
 block 2 1
 frame 1 ffffffffffff02000000000188b561667465722d626c6f636b
-
+# Explicit multi-port ring batch: both roles must land before ring-commit
+# promotes the new stable generation; frames in between keep the old one.
+ring-begin 2 reconverge 2,3
+ring-event 2 designated forwarding 2 reconverge
+ring-event 3 designated forwarding 2 reconverge
+ring-commit 2

@@ -161,7 +161,7 @@ impl Planner {
             candidates,
             port_generation: ports.generation(),
             topology_generation: topology.generation(),
-            topology_epoch: topology.applied_epoch(),
+            topology_epoch: topology.stable_epoch(),
             fdb_revision: fdb.revision(),
             learned_port,
         })
@@ -394,7 +394,14 @@ mod tests {
         let mut planner = Planner::new();
         let plan = planner.plan(&c, &ports, &fdb, &topology, 2).unwrap();
         topology
-            .apply(crate::topology::TopologyEvent {
+            .begin_batch(
+                1,
+                "loop",
+                [p(3)].into_iter().collect(),
+            )
+            .unwrap();
+        topology
+            .apply_batch_event(crate::topology::TopologyEvent {
                 port: p(3),
                 role: crate::topology::PortRole::Alternate,
                 state: crate::topology::PortState::Blocking,
@@ -402,6 +409,7 @@ mod tests {
                 reason: "loop".into(),
             })
             .unwrap();
+        topology.commit_batch(1).unwrap();
         assert!(matches!(
             planner.materialize(&plan, &c, &ports, &topology, &fdb, false),
             Err(ForwardError::TopologyGenerationChanged { .. })

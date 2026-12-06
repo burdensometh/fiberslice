@@ -14,7 +14,8 @@ use crate::fdb::{AgeReceipt, FdbError, ForwardingDatabase, LearnReceipt, Learnin
 use crate::forward::{ForwardError, ForwardPlan, MaterializedPlan, Planner, WireEgress};
 use crate::ports::{PortConfig, PortError, PortId, PortMode, PortTable};
 use crate::topology::{
-    PortRole, PortState, Topology, TopologyError, TopologyEvent, TopologyReceipt,
+    BatchCommitReceipt, PortRole, PortState, RingBatch, Topology, TopologyError, TopologyEvent,
+    TopologyReceipt,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -125,35 +126,90 @@ impl Bridge {
         id: PortId,
         expected_revision: u64,
     ) -> Result<PortConfig, BridgeError> {
+        if self.topology.pending_batch().is_some() {
+            return Err(BridgeError::Topology(
+                TopologyError::PortHasPendingBatch(id),
+            ));
+        }
         let removed = self
             .ports
             .remove(id, expected_revision)
             .map_err(BridgeError::Port)?;
         self.fdb.invalidate_port(id, false);
-        let epoch = self.topology.applied_epoch().saturating_add(1).max(1);
-        let _ = self.topology.apply(TopologyEvent {
-            port: id,
-            role: PortRole::Disabled,
-            state: PortState::Down,
-            epoch,
-            reason: "port-removed".into(),
-        });
+        // The disabled tombstone is recorded straight into the stable view; no
+        // ring batch may be open at this point.
+        let epoch = self.topology.stable_epoch().saturating_add(1).max(1);
+        self.topology
+            .begin_batch(
+                epoch,
+                "port-removed",
+                std::iter::once(id).collect(),
+            )
+            .map_err(BridgeError::Topology)?;
+        self.topology
+            .apply_batch_event(TopologyEvent {
+                port: id,
+                role: PortRole::Disabled,
+                state: PortState::Down,
+                epoch,
+                reason: "port-removed".into(),
+            })
+            .map_err(BridgeError::Topology)?;
+        self.topology
+            .commit_batch(epoch)
+            .map_err(BridgeError::Topology)?;
         Ok(removed)
     }
-    pub fn apply_topology(&mut self, event: TopologyEvent) -> Result<TopologyReceipt, BridgeError> {
-        let port = event.port;
-        let will_block = event.state != PortState::Forwarding
-            || !matches!(event.role, PortRole::Root | PortRole::Designated);
-        let receipt = self.topology.apply(event).map_err(BridgeError::Topology)?;
-        if will_block {
-            self.fdb.invalidate_port(port, true);
+
+    /// Open a ring-state batch. The batch groups every port role change of one
+    /// reconvergence wave; the data plane keeps using the previous stable
+    /// generation until all members are applied and the batch commits.
+    pub fn begin_ring_batch(
+        &mut self,
+        epoch: u64,
+        reason: impl Into<String>,
+        members: std::collections::BTreeSet<PortId>,
+    ) -> Result<RingBatch, BridgeError> {
+        for port in &members {
+            if self.ports.get(*port).is_none() {
+                return Err(BridgeError::Port(PortError::UnknownPort(*port)));
+            }
+        }
+        self.topology
+            .begin_batch(epoch, &reason.into(), members)
+            .map_err(BridgeError::Topology)
+    }
+
+    /// Apply one port's new role inside the open ring batch. Trial state never
+    /// reaches forwarding until `commit_ring_batch` promotes the whole wave.
+    pub fn apply_ring_event(
+        &mut self,
+        event: TopologyEvent,
+    ) -> Result<TopologyReceipt, BridgeError> {
+        self.topology
+            .apply_batch_event(event)
+            .map_err(BridgeError::Topology)
+    }
+
+    /// Atomically promote a fully applied batch as the new stable generation.
+    /// Learning on ports that the new generation blocks is invalidated here,
+    /// not while individual roles were landing.
+    pub fn commit_ring_batch(&mut self, epoch: u64) -> Result<BatchCommitReceipt, BridgeError> {
+        let receipt = self
+            .topology
+            .commit_batch(epoch)
+            .map_err(BridgeError::Topology)?;
+        for port in &receipt.newly_blocked {
+            self.fdb.invalidate_port(*port, true);
         }
         Ok(receipt)
     }
-    pub fn mark_topology_stable(&mut self, epoch: u64) -> Result<u64, BridgeError> {
-        self.topology
-            .mark_stable(epoch)
-            .map_err(BridgeError::Topology)
+
+    /// Abandon an open batch and restore the last stable generation. The batch
+    /// epoch is tombstoned so its events cannot be resurrected by redelivery
+    /// or a later restart.
+    pub fn abort_ring_batch(&mut self, epoch: u64) -> Result<RingBatch, BridgeError> {
+        self.topology.abort_batch(epoch).map_err(BridgeError::Topology)
     }
 
     pub fn process(
@@ -178,7 +234,7 @@ impl Bridge {
                 classified.frame.source,
                 ingress,
                 self.tick,
-                self.topology.applied_epoch(),
+                self.topology.stable_epoch(),
             )
             .map_err(BridgeError::Fdb)?;
         let plan = self
@@ -570,5 +626,92 @@ mod tests {
         let restored = Bridge::restore_v1(BridgeConfig::default(), &snapshot, 100, 5).unwrap();
         assert_eq!(restored.ports().len(), 3);
         assert_eq!(restored.fdb().len(), 1);
+    }
+
+    #[test]
+    fn learning_is_invalidated_only_when_batch_commits() {
+        use crate::topology::{PortRole, PortState, TopologyEvent};
+        let mut b = bridge();
+        let learn = EthernetFrame::new(MacAddr::BROADCAST, mac(2), None, 0x800, vec![1])
+            .unwrap()
+            .encode(false)
+            .unwrap();
+        b.process(p(2), &learn).unwrap();
+        assert_eq!(b.fdb().len(), 1);
+        b.begin_ring_batch(1, "wave", std::collections::BTreeSet::from([p(2)]))
+            .unwrap();
+        b.apply_ring_event(TopologyEvent {
+            port: p(2),
+            role: PortRole::Alternate,
+            state: PortState::Blocking,
+            epoch: 1,
+            reason: "wave".into(),
+        })
+        .unwrap();
+        // Trial state must not touch learning yet.
+        assert_eq!(b.fdb().len(), 1);
+        b.abort_ring_batch(1).unwrap();
+        assert_eq!(b.fdb().len(), 1, "abort never invalidates learning");
+        // A fresh, complete wave invalidates on commit.
+        b.begin_ring_batch(2, "wave", std::collections::BTreeSet::from([p(2)]))
+            .unwrap();
+        b.apply_ring_event(TopologyEvent {
+            port: p(2),
+            role: PortRole::Alternate,
+            state: PortState::Blocking,
+            epoch: 2,
+            reason: "wave".into(),
+        })
+        .unwrap();
+        b.commit_ring_batch(2).unwrap();
+        assert_eq!(b.fdb().len(), 0, "newly blocked port loses dynamic learning");
+    }
+
+    #[test]
+    fn snapshot_carries_pending_batch_and_aborted_epochs() {
+        use crate::topology::{PortRole, PortState, TopologyEvent};
+        let mut b = bridge();
+        b.begin_ring_batch(1, "first", std::collections::BTreeSet::from([p(2)]))
+            .unwrap();
+        b.apply_ring_event(TopologyEvent {
+            port: p(2),
+            role: PortRole::Alternate,
+            state: PortState::Blocking,
+            epoch: 1,
+            reason: "first".into(),
+        })
+        .unwrap();
+        b.abort_ring_batch(1).unwrap();
+        b.begin_ring_batch(2, "second", std::collections::BTreeSet::from([p(2), p(3)]))
+            .unwrap();
+        b.apply_ring_event(TopologyEvent {
+            port: p(2),
+            role: PortRole::Alternate,
+            state: PortState::Blocking,
+            epoch: 2,
+            reason: "second".into(),
+        })
+        .unwrap();
+        let snapshot = b.snapshot_v1();
+        assert!(snapshot.contains("aborted=1"));
+        assert!(snapshot.contains("batch epoch=2"));
+        let restored = Bridge::restore_v1(BridgeConfig::default(), &snapshot, 10, 0).unwrap();
+        assert!(restored.topology().is_aborted_epoch(1));
+        let batch = restored.topology().pending_batch().expect("pending restored");
+        assert_eq!(batch.epoch, 2);
+        assert_eq!(batch.applied.len(), 1);
+        assert!(restored.topology().allows_forward(p(2)));
+    }
+
+    #[test]
+    fn cannot_remove_port_while_batch_is_open() {
+        let mut b = bridge();
+        b.begin_ring_batch(1, "wave", std::collections::BTreeSet::from([p(2)]))
+            .unwrap();
+        let revision = b.ports().get(p(2)).unwrap().revision;
+        assert!(matches!(
+            b.remove_port(p(2), revision),
+            Err(BridgeError::Topology(_))
+        ));
     }
 }

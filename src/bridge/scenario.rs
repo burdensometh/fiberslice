@@ -3,6 +3,7 @@ use crate::capture::{CaptureRule, PointFilter};
 use crate::codec::{hex_decode, VlanId};
 use crate::ports::{PortConfig, PortId};
 use crate::topology::{PortRole, PortState, TopologyEvent};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ScenarioEvent {
@@ -37,6 +38,24 @@ pub enum ScenarioEvent {
         ticks: u64,
     },
     Stable {
+        epoch: u64,
+    },
+    /// `ring-begin <epoch> <reason> <port,port,...>`
+    RingBegin {
+        epoch: u64,
+        reason: String,
+        members: BTreeSet<PortId>,
+    },
+    /// `ring-event <port> <role> <state> <epoch> <reason>`
+    RingEvent {
+        event: TopologyEvent,
+    },
+    /// `ring-commit <epoch>`
+    RingCommit {
+        epoch: u64,
+    },
+    /// `ring-abort <epoch>`
+    RingAbort {
         epoch: u64,
     },
 }
@@ -94,28 +113,61 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
                 Err(e) => report.errors.push(format!("line {}: {e}", line_no + 1)),
             },
             ScenarioEvent::Block { port, epoch } => {
-                bridge.apply_topology(TopologyEvent {
+                // Legacy single-event shorthand: a one-port ring wave that is
+                // applied and promoted as a complete, stable generation.
+                bridge.begin_ring_batch(
+                    epoch,
+                    "scenario-block",
+                    std::iter::once(port).collect(),
+                )?;
+                bridge.apply_ring_event(TopologyEvent {
                     port,
                     role: PortRole::Alternate,
                     state: PortState::Blocking,
                     epoch,
                     reason: "scenario-block".into(),
                 })?;
+                bridge.commit_ring_batch(epoch)?;
             }
             ScenarioEvent::Forward { port, epoch } => {
-                bridge.apply_topology(TopologyEvent {
+                bridge.begin_ring_batch(
+                    epoch,
+                    "scenario-forward",
+                    std::iter::once(port).collect(),
+                )?;
+                bridge.apply_ring_event(TopologyEvent {
                     port,
                     role: PortRole::Designated,
                     state: PortState::Forwarding,
                     epoch,
                     reason: "scenario-forward".into(),
                 })?;
+                bridge.commit_ring_batch(epoch)?;
             }
             ScenarioEvent::Advance { ticks } => {
                 bridge.advance(ticks);
             }
             ScenarioEvent::Stable { epoch } => {
-                bridge.mark_topology_stable(epoch)?;
+                // Legacy shorthand: commit whatever single-port waves the
+                // block/forward shorthand opened. Explicit ring batches use
+                // ring-commit instead.
+                bridge.commit_ring_batch(epoch)?;
+            }
+            ScenarioEvent::RingBegin {
+                epoch,
+                reason,
+                members,
+            } => {
+                bridge.begin_ring_batch(epoch, reason, members)?;
+            }
+            ScenarioEvent::RingEvent { event } => {
+                bridge.apply_ring_event(event)?;
+            }
+            ScenarioEvent::RingCommit { epoch } => {
+                bridge.commit_ring_batch(epoch)?;
+            }
+            ScenarioEvent::RingAbort { epoch } => {
+                bridge.abort_ring_batch(epoch)?;
             }
         }
     }
@@ -167,6 +219,48 @@ fn parse_event(line: &str) -> Result<ScenarioEvent, String> {
             ticks: number(ticks, "ticks")?,
         }),
         ["stable", epoch] => Ok(ScenarioEvent::Stable {
+            epoch: number(epoch, "epoch")?,
+        }),
+        ["ring-begin", epoch, reason, members] => {
+            let members = members
+                .split(',')
+                .filter(|item| !item.is_empty())
+                .map(port)
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            Ok(ScenarioEvent::RingBegin {
+                epoch: number(epoch, "epoch")?,
+                reason: (*reason).into(),
+                members,
+            })
+        }
+        ["ring-event", id, role_text, state_text, epoch, reason] => {
+            let role = match *role_text {
+                "root" => PortRole::Root,
+                "designated" => PortRole::Designated,
+                "alternate" => PortRole::Alternate,
+                "disabled" => PortRole::Disabled,
+                other => return Err(format!("invalid role {other}")),
+            };
+            let state = match *state_text {
+                "forwarding" => PortState::Forwarding,
+                "blocking" => PortState::Blocking,
+                "down" => PortState::Down,
+                other => return Err(format!("invalid state {other}")),
+            };
+            Ok(ScenarioEvent::RingEvent {
+                event: TopologyEvent {
+                    port: port(id)?,
+                    role,
+                    state,
+                    epoch: number(epoch, "epoch")?,
+                    reason: (*reason).into(),
+                },
+            })
+        }
+        ["ring-commit", epoch] => Ok(ScenarioEvent::RingCommit {
+            epoch: number(epoch, "epoch")?,
+        }),
+        ["ring-abort", epoch] => Ok(ScenarioEvent::RingAbort {
             epoch: number(epoch, "epoch")?,
         }),
         _ => Err(format!("unknown event: {line}")),
