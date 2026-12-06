@@ -343,10 +343,7 @@ impl PortTable {
             .ports
             .get(&egress)
             .ok_or(PortError::UnknownPort(egress))?;
-        Ok(!matches!(
-            (&source.isolation_group, &target.isolation_group),
-            (Some(left), Some(right)) if left == right
-        ))
+        Ok(configs_may_communicate(source, target))
     }
 
     pub fn vlan_members(&self, vlan: VlanId) -> impl Iterator<Item = PortId> + '_ {
@@ -354,6 +351,23 @@ impl PortTable {
             .values()
             .filter(move |port| port.admin_up && port.mode.carries(vlan))
             .map(|port| port.id)
+    }
+}
+
+fn configs_may_communicate(source: &PortConfig, target: &PortConfig) -> bool {
+    !matches!(
+        (&source.isolation_group, &target.isolation_group),
+        (Some(left), Some(right)) if left == right
+    )
+}
+
+impl PortConfig {
+    /// Isolation-group check for a pair of already-fetched configurations.
+    /// Equivalent to [`PortTable::may_communicate`] but without resolving
+    /// either port again, so a table walk can hold the ingress configuration
+    /// and test each candidate directly.
+    pub fn communicates_with(&self, other: &PortConfig) -> bool {
+        configs_may_communicate(other, self)
     }
 }
 

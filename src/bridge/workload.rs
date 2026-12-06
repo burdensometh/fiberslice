@@ -141,7 +141,9 @@ pub fn run_workload(config: WorkloadConfig) -> Result<WorkloadReport, BridgeErro
         encoded_bytes = encoded_bytes.saturating_add(materialized.encoded_bytes);
     }
     let execution = run_started.elapsed();
-    let reference_cases = verify_reference()?;
+    let reference_cases =
+        verify_table_reference(&ports, &fdb, &topology, &vlans, config.fdb_entries)?
+            + verify_class_reference()?;
     Ok(WorkloadReport {
         configured_ports: config.ports,
         configured_vlans: config.vlans,
@@ -166,7 +168,110 @@ fn mac_for(n: usize) -> MacAddr {
     ])
 }
 
-fn verify_reference() -> Result<usize, BridgeError> {
+/// Cross-check the planner against the independent linear reference on the
+/// real workload table, after the timed run. Samples are chosen to include
+/// entries learned on the ingress VLAN's own ports, destinations learned
+/// elsewhere in the table, an unknown unicast, broadcast and multicast, so the
+/// fast path and the strict short-circuit are both exercised at scale.
+fn verify_table_reference(
+    ports: &PortTable,
+    fdb: &ForwardingDatabase,
+    topology: &Topology,
+    vlans: &[VlanId],
+    fdb_entries: usize,
+) -> Result<usize, BridgeError> {
+    let mut planner = Planner::new();
+    let mut cases = 0usize;
+    for vlan_index in 0..vlans.len() {
+        let vlan = vlans[vlan_index];
+        let ingress = PortId::new((vlan_index + 1) as u16).map_err(BridgeError::Port)?;
+        let entry_count = 1 + (fdb_entries - 1 - vlan_index) / vlans.len();
+        // One destination on the ingress port itself, one deep in the table,
+        // and one unknown address; multiply the choice across the sweep by
+        // stepping through the entry space.
+        let picks = [1usize, entry_count / 2, entry_count.saturating_sub(1)];
+        for &cycle in &picks {
+            let destination_index = vlan_index + cycle * vlans.len();
+            let destination = mac_for(destination_index);
+            compare_one(
+                &mut planner,
+                ports,
+                fdb,
+                topology,
+                ingress,
+                vlan,
+                destination,
+                vlan_index,
+            )?;
+            cases += 1;
+        }
+        // Unknown unicast within the VLAN, plus broadcast and multicast.
+        for destination in [
+            mac_for(fdb_entries + vlan_index + 1),
+            MacAddr::BROADCAST,
+            MacAddr::new([0x01, 0, 0, 0, 0, 1]),
+        ] {
+            compare_one(
+                &mut planner,
+                ports,
+                fdb,
+                topology,
+                ingress,
+                vlan,
+                destination,
+                vlan_index,
+            )?;
+            cases += 1;
+        }
+    }
+    Ok(cases)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_one(
+    planner: &mut Planner,
+    ports: &PortTable,
+    fdb: &ForwardingDatabase,
+    topology: &Topology,
+    ingress: PortId,
+    vlan: VlanId,
+    destination: MacAddr,
+    vlan_index: usize,
+) -> Result<(), BridgeError> {
+    let source = MacAddr::new([
+        2,
+        0xbb,
+        ((vlan_index >> 8) & 0xff) as u8,
+        (vlan_index & 0xff) as u8,
+        ((destination.octets()[4]) & 0xff) as u8,
+        destination.octets()[5],
+    ]);
+    let frame = EthernetFrame::new(destination, source, None, 0x88b5, vec![0x5a; 32])
+        .map_err(BridgeError::Codec)?;
+    let classified = ports
+        .classify_ingress(ingress, frame)
+        .map_err(BridgeError::Port)?;
+    let plan = planner
+        .plan(&classified, ports, fdb, topology, 2)
+        .map_err(BridgeError::Forward)?;
+    let reference =
+        reference_egress(&classified, ports, fdb, topology, 2).map_err(BridgeError::Forward)?;
+    if plan
+        .egress
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        != reference
+    {
+        return Err(BridgeError::Scenario(format!(
+            "optimized planner disagrees with independent linear reference for VLAN {} destination {}",
+            vlan, destination
+        )));
+    }
+    Ok(())
+}
+
+fn verify_class_reference() -> Result<usize, BridgeError> {
     let vlan = VlanId::new(77).map_err(BridgeError::Codec)?;
     let mut ports = PortTable::new();
     let mut topology = Topology::new();
@@ -228,7 +333,9 @@ mod tests {
             lookups: 50,
         })
         .unwrap();
-        assert_eq!(report.reference_cases, 3);
+        // Per VLAN: 3 in-table picks + unknown/broadcast/multicast = 6 cases;
+        // 4 VLANs, plus the 3 class cases.
+        assert_eq!(report.reference_cases, 4 * 6 + 3);
         assert!(report.fdb_entries > 0);
     }
 }
