@@ -22,8 +22,9 @@ cargo run --release -- workload 2000 200000 10000
 
 ## Contract highlights
 
-- VLAN IDs 1–4094 are forwarding domains. A VID 0 priority tag is accepted only on a trunk with a native VLAN. VID 4095 and stacked tags are rejected.
-- Access ingress must be untagged. Trunk ingress must be allowed and tagged unless it uses the configured native VLAN. Access egress is untagged; trunk egress is tagged except on its native VLAN.
+- VLAN IDs 1–4094 are forwarding domains. A VID 0 tag is a priority tag: on a trunk it maps to the configured native VLAN, and on an access port it maps to that port's access VLAN. VID 4095 and stacked tags are rejected; an ordinary tag carrying a nonzero VID on an access port is rejected.
+- Access ingress accepts untagged frames and VID 0 priority-tagged frames (the PCP/DEI bits are carried through classification and rewritten onto non-native trunk egress); ordinary VLAN tags are still rejected. Trunk ingress must be allowed and tagged unless it uses the configured native VLAN. Access egress is untagged; trunk egress is tagged except on its native VLAN.
+- Ingress capture records the original wire bytes verbatim, so an ingress mirror keeps the original priority tag (including its TCI); access egress still emits untagged bytes.
 - Learning keys are `(VLAN, MAC)`. Broadcast, multicast and zero source addresses are never learned. Static entries do not age or move. Repeated dynamic moves enter hold-down.
 - A plan binds the port-table generation, topology generation and FDB revision. Materialization fails instead of emitting a stale mixture after any of those authorities changes.
 - Blocking/down ports cannot learn or forward. Moving a port out of forwarding invalidates dynamic records that point at it.

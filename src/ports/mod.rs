@@ -243,6 +243,15 @@ impl PortTable {
         }
         let (vlan, priority, drop_eligible, ingress_was_tagged) = match (&port.mode, frame.tag) {
             (PortMode::Access { vlan }, None) => (*vlan, 0, false, false),
+            // A VID 0 tag is a priority tag rather than a VLAN assignment: an
+            // access port classifies it into its own access VLAN, while the
+            // PCP/DEI bits survive in the classified metadata for retagging on
+            // non-native trunk egress.
+            (PortMode::Access { vlan }, Some(tag)) if tag.vid == 0 => {
+                (*vlan, tag.pcp, tag.dei, true)
+            }
+            // Any tag carrying a real VID (1..=4094) is an ordinary VLAN tag
+            // and stays rejected on an access port.
             (PortMode::Access { .. }, Some(_)) => return Err(PortError::TaggedOnAccess(ingress)),
             (
                 PortMode::Trunk {
@@ -420,7 +429,11 @@ impl Display for PortError {
                 "port {port} revision mismatch: expected {expected}, actual {actual}"
             ),
             Self::TaggedOnAccess(port) => {
-                write!(f, "tagged ingress is not accepted on access port {port}")
+                write!(
+                    f,
+                    "ordinary VLAN tag (VID != 0) is not accepted on access port {port}; \
+                     only untagged and VID 0 priority-tagged frames are allowed"
+                )
             }
             Self::MissingNativeVlan(port) => {
                 write!(f, "untagged ingress on trunk {port} has no native VLAN")
