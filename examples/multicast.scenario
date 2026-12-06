@@ -1,0 +1,46 @@
+# FiberSlice multicast membership registration demo (FSL-22)
+#
+# Syntax additions:
+#   mcast-join   <port> <vlan> <group-mac> <ttl-ticks>   (register/insert)
+#   mcast-renew  <port> <vlan> <group-mac> <ttl-ticks>   (extend deadline)
+#   mcast-leave  <port> <vlan> <group-mac>               (withdraw now)
+# Group MACs accept colon form (01:00:5e:00:00:01) or 12 hex digits.
+# Registrations are stamped with the bridge tick; `advance` ages them.
+
+# access <id> <name> <vlan>
+access 1 ingress 10
+access 2 member-a 10
+access 3 member-b 10
+access 4 other-domain 20
+# trunk <id> <name> <allowed comma list> <native or ->
+trunk 5 uplink 10,20 -
+capture-all 1 1
+
+# Register group 01:00:5e:00:00:01 on the three same-domain member ports,
+# each with a 100-tick finite lifetime.
+mcast-join 2 10 01:00:5e:00:00:01 100
+mcast-join 3 10 01:00:5e:00:00:01 100
+mcast-join 5 10 01:00:5e:00:00:01 100
+
+# Registered multicast frame from port 1: only members 2, 3 and trunk 5
+# (which carries VLAN 10) receive it; port 4 is in VLAN 20 and is excluded.
+# dst=01:00:5e:00:00:01 src=02:00:00:00:00:01 ethertype=0x0800 payload="registered"
+frame 1 01005e000001020000000001080072656769737465726564
+
+# Block member port 3 in the topology: the registration is kept, but the
+# forwarding-state filter removes it from egress and the receipt reports
+# topology-blocked for port 3.
+block 3 1
+frame 1 01005e0000010200000000010800626c6f636b65642d6d656d626572
+
+# An unregistered multicast group follows the original flooding rule
+# (port 3 is still blocked, so the flood set is 2 and 5).
+# dst=01:00:5e:00:00:99 payload="flood"
+frame 1 01005e0000990200000000010800666c6f6f64
+
+# Restore forwarding on port 3 and advance past the 100-tick membership
+# deadline: all registrations expire, so the original group now floods too.
+forward 3 2
+advance 101
+# dst=01:00:5e:00:00:01 payload="expired"
+frame 1 01005e000001020000000001080065787069726564

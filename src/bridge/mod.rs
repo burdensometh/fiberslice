@@ -9,9 +9,13 @@ pub use workload::{run_workload, WorkloadConfig, WorkloadReport};
 use crate::capture::{
     CaptureError, CaptureRule, Observation, ObservationPoint, ObserveResult, Recorder,
 };
-use crate::codec::{decode, CodecError, VlanId};
+use crate::codec::{decode, CodecError, MacAddr, VlanId};
 use crate::fdb::{AgeReceipt, FdbError, ForwardingDatabase, LearnReceipt, LearningPolicy};
 use crate::forward::{ForwardError, ForwardPlan, MaterializedPlan, Planner, WireEgress};
+use crate::mcast::{
+    McastError, McastKey, MembershipPolicy, MembershipReceipt, MulticastAgeReceipt,
+    MulticastDecision, MulticastRegistry,
+};
 use crate::ports::{PortConfig, PortError, PortId, PortMode, PortTable};
 use crate::topology::{
     PortRole, PortState, Topology, TopologyError, TopologyEvent, TopologyReceipt,
@@ -23,6 +27,7 @@ use std::fmt::{Display, Formatter};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BridgeConfig {
     pub learning: LearningPolicy,
+    pub membership: MembershipPolicy,
     pub capture_capacity: usize,
     pub capture_record_limit: usize,
     pub pad_to_minimum: bool,
@@ -31,6 +36,7 @@ impl Default for BridgeConfig {
     fn default() -> Self {
         Self {
             learning: LearningPolicy::default(),
+            membership: MembershipPolicy::default(),
             capture_capacity: 1024,
             capture_record_limit: 1518,
             pad_to_minimum: true,
@@ -50,6 +56,9 @@ pub struct ForwardReceipt {
     pub ingress_capture: ObserveResult,
     pub egress_captures: Vec<(PortId, ObserveResult)>,
     pub encoded_bytes: usize,
+    /// Multicast membership receipt: used members and per-member filter reasons.
+    /// `None` for non-multicast destinations.
+    pub multicast: Option<MulticastDecision>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,15 +67,19 @@ pub struct Bridge {
     tick: u64,
     ports: PortTable,
     fdb: ForwardingDatabase,
+    mcast: MulticastRegistry,
     topology: Topology,
     capture: Recorder,
     planner: Planner,
     last_receipt: Option<ForwardReceipt>,
+    last_mcast_age: Option<MulticastAgeReceipt>,
 }
 
 impl Bridge {
     pub fn new(config: BridgeConfig) -> Result<Self, BridgeError> {
         let fdb = ForwardingDatabase::new(config.learning.clone()).map_err(BridgeError::Fdb)?;
+        let mcast =
+            MulticastRegistry::new(config.membership.clone()).map_err(BridgeError::Mcast)?;
         let capture = Recorder::new(config.capture_capacity, config.capture_record_limit)
             .map_err(BridgeError::Capture)?;
         Ok(Self {
@@ -74,10 +87,12 @@ impl Bridge {
             tick: 0,
             ports: PortTable::new(),
             fdb,
+            mcast,
             topology: Topology::new(),
             capture,
             planner: Planner::new(),
             last_receipt: None,
+            last_mcast_age: None,
         })
     }
     pub fn tick(&self) -> u64 {
@@ -89,6 +104,18 @@ impl Bridge {
     pub fn fdb(&self) -> &ForwardingDatabase {
         &self.fdb
     }
+    /// The multicast membership authority (read-only view).
+    pub fn mcast(&self) -> &MulticastRegistry {
+        &self.mcast
+    }
+    /// Mutable multicast authority for explicit-tick registration/aging.
+    pub fn mcast_mut(&mut self) -> &mut MulticastRegistry {
+        &mut self.mcast
+    }
+    /// Alias for [`Bridge::mcast`] using the full "multicast" vocabulary.
+    pub fn multicast(&self) -> &MulticastRegistry {
+        &self.mcast
+    }
     pub fn topology(&self) -> &Topology {
         &self.topology
     }
@@ -98,6 +125,9 @@ impl Bridge {
     pub fn last_receipt(&self) -> Option<&ForwardReceipt> {
         self.last_receipt.as_ref()
     }
+    pub fn last_mcast_age(&self) -> Option<&MulticastAgeReceipt> {
+        self.last_mcast_age.as_ref()
+    }
     pub fn replace_capture_rules(&mut self, rules: Vec<CaptureRule>) -> Result<(), BridgeError> {
         self.capture
             .replace_rules(rules)
@@ -105,19 +135,160 @@ impl Bridge {
     }
     pub fn advance(&mut self, delta: u64) -> AgeReceipt {
         self.tick = self.tick.saturating_add(delta);
-        self.fdb.age(self.tick)
+        let fdb_receipt = self.fdb.age(self.tick);
+        let mcast_receipt = self.mcast.age(self.tick);
+        self.last_mcast_age = Some(mcast_receipt);
+        fdb_receipt
     }
+    /// Age multicast memberships at the current bridge tick without moving
+    /// the clock.
+    pub fn age_multicast(&mut self) -> MulticastAgeReceipt {
+        let receipt = self.mcast.age(self.tick);
+        self.last_mcast_age = Some(receipt.clone());
+        receipt
+    }
+
+    // --- Multicast membership registration ---------------------------------
+    //
+    // Registration is a control-plane operation stamped with the bridge
+    // clock. The registry stays independent of the live port/topology state;
+    // the planner applies domain and forwarding-state filters per frame and
+    // reports them in the receipt. Structural port changes evict eagerly.
+
+    /// Register (or renew) a finite-lifetime membership of `port` in the
+    /// multicast group `group` inside bridge domain `vlan`. The TTL is in
+    /// ticks; renewal extends the deadline and bumps the generation so the
+    /// previous deadline token cannot remove the renewed record.
+    pub fn register_multicast(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.mcast
+            .register(vlan, group, port, ttl_ticks, self.tick)
+            .map_err(BridgeError::Mcast)
+    }
+    /// Register at an explicit tick (deterministic tests and recovery flows).
+    pub fn register_multicast_at(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+        now: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.mcast
+            .register(vlan, group, port, ttl_ticks, now)
+            .map_err(BridgeError::Mcast)
+    }
+    /// Renew an existing membership; semantics are identical to
+    /// [`Bridge::register_multicast`] (upsert with a fresh deadline).
+    pub fn renew_multicast(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.register_multicast(vlan, group, port, ttl_ticks)
+    }
+    /// Remove one membership immediately. Returns `true` if it existed.
+    pub fn leave_multicast(&mut self, vlan: VlanId, group: MacAddr, port: PortId) -> bool {
+        self.mcast.leave(McastKey::new(vlan, group), port)
+    }
+    /// Remove every member of a multicast group in a domain.
+    pub fn leave_multicast_group(&mut self, vlan: VlanId, group: MacAddr) -> Vec<PortId> {
+        self.mcast.leave_group(McastKey::new(vlan, group))
+    }
+
+    // Vocabulary aliases for callers that prefer join/register_mcast names.
+    /// Alias for [`Bridge::register_multicast`].
+    pub fn join_multicast(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.register_multicast(vlan, group, port, ttl_ticks)
+    }
+    /// Alias for [`Bridge::register_multicast`] using the `mcast` short name.
+    pub fn register_mcast(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.register_multicast(vlan, group, port, ttl_ticks)
+    }
+    /// Alias for [`Bridge::renew_multicast`].
+    pub fn renew_mcast(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.renew_multicast(vlan, group, port, ttl_ticks)
+    }
+    /// Alias for [`Bridge::leave_multicast`].
+    pub fn unregister_multicast(&mut self, vlan: VlanId, group: MacAddr, port: PortId) -> bool {
+        self.leave_multicast(vlan, group, port)
+    }
+    /// Alias for [`Bridge::leave_multicast`] using the `mcast` short name.
+    pub fn leave_mcast(&mut self, vlan: VlanId, group: MacAddr, port: PortId) -> bool {
+        self.leave_multicast(vlan, group, port)
+    }
+    /// Alias for [`Bridge::register_multicast`] with the "add member" vocabulary.
+    pub fn add_multicast_member(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.register_multicast(vlan, group, port, ttl_ticks)
+    }
+    /// Alias for [`Bridge::register_multicast`] with the short `mcast` name.
+    pub fn add_mcast_member(
+        &mut self,
+        vlan: VlanId,
+        group: MacAddr,
+        port: PortId,
+        ttl_ticks: u64,
+    ) -> Result<MembershipReceipt, BridgeError> {
+        self.register_multicast(vlan, group, port, ttl_ticks)
+    }
+    /// Alias for [`Bridge::leave_multicast`] with the "remove member" vocabulary.
+    pub fn remove_multicast_member(&mut self, vlan: VlanId, group: MacAddr, port: PortId) -> bool {
+        self.leave_multicast(vlan, group, port)
+    }
+    /// Alias for [`Bridge::leave_multicast`] with the short `mcast` name.
+    pub fn remove_mcast_member(&mut self, vlan: VlanId, group: MacAddr, port: PortId) -> bool {
+        self.leave_multicast(vlan, group, port)
+    }
+
     pub fn apply_port(&mut self, config: PortConfig) -> Result<u64, BridgeError> {
         let id = config.id;
-        let changed = self
-            .ports
-            .get(id)
+        let old = self.ports.get(id).cloned();
+        let changed = old
+            .as_ref()
             .is_some_and(|old| old.mode != config.mode || old.admin_up != config.admin_up);
+        // Domains carried by the new profile; memberships in any other domain
+        // of this port are evicted immediately after the table update.
+        let kept_vlans: std::collections::BTreeSet<VlanId> = match &config.mode {
+            PortMode::Access { vlan } => std::collections::BTreeSet::from([*vlan]),
+            PortMode::Trunk { allowed, .. } => allowed.iter().copied().collect(),
+        };
         let generation = self.ports.apply(config).map_err(BridgeError::Port)?;
         self.topology.ensure_forwarding(id);
         if changed {
             self.fdb.invalidate_port(id, true);
         }
+        self.mcast.prune_port_vlans(id, &kept_vlans);
         Ok(generation)
     }
     pub fn remove_port(
@@ -130,6 +301,8 @@ impl Bridge {
             .remove(id, expected_revision)
             .map_err(BridgeError::Port)?;
         self.fdb.invalidate_port(id, false);
+        // Port withdrawal removes every multicast membership anchored at it.
+        self.mcast.remove_port(id);
         let epoch = self.topology.applied_epoch().saturating_add(1).max(1);
         let _ = self.topology.apply(TopologyEvent {
             port: id,
@@ -187,10 +360,12 @@ impl Bridge {
                 &classified,
                 &self.ports,
                 &self.fdb,
+                &self.mcast,
                 &self.topology,
                 self.tick,
             )
             .map_err(BridgeError::Forward)?;
+        let multicast_report = plan.multicast.clone();
         let ingress_capture = self.capture.observe(Observation {
             decision_id: plan.decision_id,
             point: ObservationPoint::Ingress,
@@ -212,6 +387,7 @@ impl Bridge {
                 &self.ports,
                 &self.topology,
                 &self.fdb,
+                &self.mcast,
                 self.config.pad_to_minimum,
             )
             .map_err(BridgeError::Forward)?;
@@ -239,6 +415,7 @@ impl Bridge {
             ingress_capture,
             egress_captures,
             encoded_bytes,
+            multicast: multicast_report,
         };
         self.last_receipt = Some(receipt.clone());
         Ok(receipt)
@@ -263,6 +440,8 @@ impl Bridge {
         }
         out.push_str("[fdb]\n");
         out.push_str(&self.fdb.snapshot_v1(self.tick));
+        out.push_str("[mcast]\n");
+        out.push_str(&self.mcast.snapshot_v1(self.tick));
         out.push_str("[topology]\n");
         out.push_str(&self.topology.snapshot_v1());
         out.push_str("[capture]\n");
@@ -296,6 +475,10 @@ impl Bridge {
             .ok_or_else(|| BridgeError::InvalidSnapshot("missing fdb".into()))?;
         bridge.fdb =
             ForwardingDatabase::restore_v1(fdb, bridge.tick, downtime).map_err(BridgeError::Fdb)?;
+        if let Some(mcast_section) = sections.get("mcast") {
+            bridge.mcast = MulticastRegistry::restore_v1(mcast_section, bridge.tick, downtime)
+                .map_err(BridgeError::Mcast)?;
+        }
         let topology = sections
             .get("topology")
             .ok_or_else(|| BridgeError::InvalidSnapshot("missing topology".into()))?;
@@ -437,6 +620,7 @@ pub enum BridgeError {
     Codec(CodecError),
     Port(PortError),
     Fdb(FdbError),
+    Mcast(McastError),
     Topology(TopologyError),
     Forward(ForwardError),
     Capture(CaptureError),
@@ -451,6 +635,7 @@ impl Display for BridgeError {
             Self::Codec(e) => e.fmt(f),
             Self::Port(e) => e.fmt(f),
             Self::Fdb(e) => e.fmt(f),
+            Self::Mcast(e) => e.fmt(f),
             Self::Topology(e) => e.fmt(f),
             Self::Forward(e) => e.fmt(f),
             Self::Capture(e) => e.fmt(f),

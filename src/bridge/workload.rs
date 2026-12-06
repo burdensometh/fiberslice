@@ -1,9 +1,10 @@
 use super::BridgeError;
 use crate::codec::{EthernetFrame, MacAddr, VlanId};
 use crate::fdb::{ForwardingDatabase, LearningPolicy};
-use crate::forward::{reference_egress, Planner};
+use crate::forward::{reference_egress, reference_multicast_egress, Planner};
+use crate::mcast::{MembershipPolicy, MulticastRegistry};
 use crate::ports::{PortConfig, PortId, PortTable};
-use crate::topology::Topology;
+use crate::topology::{PortRole, PortState, Topology, TopologyEvent};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,6 +96,9 @@ pub fn run_workload(config: WorkloadConfig) -> Result<WorkloadReport, BridgeErro
     let setup = setup_started.elapsed();
     let run_started = Instant::now();
     let mut planner = Planner::new();
+    // The workload only exercises unicast/broadcast paths; an empty registry
+    // keeps the multicast authority bound to the plan without changing egress.
+    let mcast = MulticastRegistry::new(MembershipPolicy::default()).map_err(BridgeError::Mcast)?;
     let mut egress_total = 0usize;
     let mut encoded_bytes = 0usize;
     for n in 0..config.lookups {
@@ -126,10 +130,10 @@ pub fn run_workload(config: WorkloadConfig) -> Result<WorkloadReport, BridgeErro
             .classify_ingress(ingress, frame)
             .map_err(BridgeError::Port)?;
         let plan = planner
-            .plan(&classified, &ports, &fdb, &topology, 2)
+            .plan(&classified, &ports, &fdb, &mcast, &topology, 2)
             .map_err(BridgeError::Forward)?;
         let materialized = planner
-            .materialize(&plan, &classified, &ports, &topology, &fdb, false)
+            .materialize(&plan, &classified, &ports, &topology, &fdb, &mcast, false)
             .map_err(BridgeError::Forward)?;
         if materialized.outputs.len() != 1 {
             return Err(BridgeError::Scenario(format!(
@@ -187,6 +191,8 @@ fn verify_reference() -> Result<usize, BridgeError> {
         0,
     )
     .map_err(BridgeError::Fdb)?;
+    let mut mcast =
+        MulticastRegistry::new(MembershipPolicy::default()).map_err(BridgeError::Mcast)?;
     let mut planner = Planner::new();
     let mut cases = 0;
     for destination in [known, MacAddr::BROADCAST, mac_for(43)] {
@@ -196,7 +202,7 @@ fn verify_reference() -> Result<usize, BridgeError> {
             .classify_ingress(PortId::new(1).map_err(BridgeError::Port)?, frame)
             .map_err(BridgeError::Port)?;
         let plan = planner
-            .plan(&classified, &ports, &fdb, &topology, 2)
+            .plan(&classified, &ports, &fdb, &mcast, &topology, 2)
             .map_err(BridgeError::Forward)?;
         let reference = reference_egress(&classified, &ports, &fdb, &topology, 2)
             .map_err(BridgeError::Forward)?;
@@ -213,7 +219,85 @@ fn verify_reference() -> Result<usize, BridgeError> {
         }
         cases += 1;
     }
+    // Multicast parity: a registered group is restricted to live members.
+    let group = MacAddr::new([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]);
+    for member in [2u16, 4, 6] {
+        mcast
+            .register(
+                vlan,
+                group,
+                PortId::new(member).map_err(BridgeError::Port)?,
+                100,
+                1,
+            )
+            .map_err(BridgeError::Mcast)?;
+    }
+    let mcast_frame = |destination: MacAddr| {
+        EthernetFrame::new(destination, mac_for(9), None, 0x88b5, vec![1])
+            .map_err(BridgeError::Codec)
+    };
+    let ingress = PortId::new(1).map_err(BridgeError::Port)?;
+    let classified = ports
+        .classify_ingress(ingress, mcast_frame(group)?)
+        .map_err(BridgeError::Port)?;
+    let plan = planner
+        .plan(&classified, &ports, &fdb, &mcast, &topology, 2)
+        .map_err(BridgeError::Forward)?;
+    let reference = reference_multicast_egress(&classified, &ports, &mcast, &topology, 2)
+        .map_err(BridgeError::Forward)?;
+    assert_multicast_parity(&plan.egress, &reference)?;
+    cases += 1;
+    // An unknown multicast group keeps the original flood rule.
+    let unknown_group = MacAddr::new([0x01, 0x00, 0x5e, 0x00, 0x00, 0x99]);
+    let classified = ports
+        .classify_ingress(ingress, mcast_frame(unknown_group)?)
+        .map_err(BridgeError::Port)?;
+    let plan = planner
+        .plan(&classified, &ports, &fdb, &mcast, &topology, 2)
+        .map_err(BridgeError::Forward)?;
+    let reference = reference_multicast_egress(&classified, &ports, &mcast, &topology, 2)
+        .map_err(BridgeError::Forward)?;
+    assert_multicast_parity(&plan.egress, &reference)?;
+    cases += 1;
+    // Block one registered member: it stays registered but is filtered by
+    // forwarding state, and the planner must match the linear reference.
+    topology
+        .apply(TopologyEvent {
+            port: PortId::new(4).map_err(BridgeError::Port)?,
+            role: PortRole::Alternate,
+            state: PortState::Blocking,
+            epoch: 1,
+            reason: "reference-block".into(),
+        })
+        .map_err(BridgeError::Topology)?;
+    let classified = ports
+        .classify_ingress(ingress, mcast_frame(group)?)
+        .map_err(BridgeError::Port)?;
+    let plan = planner
+        .plan(&classified, &ports, &fdb, &mcast, &topology, 2)
+        .map_err(BridgeError::Forward)?;
+    let reference = reference_multicast_egress(&classified, &ports, &mcast, &topology, 2)
+        .map_err(BridgeError::Forward)?;
+    assert_multicast_parity(&plan.egress, &reference)?;
+    cases += 1;
     Ok(cases)
+}
+
+fn assert_multicast_parity(
+    planned: &[PortId],
+    reference: &std::collections::BTreeSet<PortId>,
+) -> Result<(), BridgeError> {
+    if planned
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        != *reference
+    {
+        return Err(BridgeError::Scenario(
+            "multicast planner disagrees with independent linear reference".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -228,7 +312,7 @@ mod tests {
             lookups: 50,
         })
         .unwrap();
-        assert_eq!(report.reference_cases, 3);
+        assert_eq!(report.reference_cases, 6);
         assert!(report.fdb_entries > 0);
     }
 }

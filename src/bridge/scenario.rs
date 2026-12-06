@@ -1,6 +1,7 @@
 use super::{Bridge, BridgeError};
 use crate::capture::{CaptureRule, PointFilter};
-use crate::codec::{hex_decode, VlanId};
+use crate::codec::{hex_decode, MacAddr, VlanId};
+use crate::mcast::MulticastDecision;
 use crate::ports::{PortConfig, PortId};
 use crate::topology::{PortRole, PortState, TopologyEvent};
 
@@ -39,6 +40,20 @@ pub enum ScenarioEvent {
     Stable {
         epoch: u64,
     },
+    /// Register or renew a time-limited multicast membership.
+    McastJoin {
+        port: PortId,
+        vlan: VlanId,
+        group: MacAddr,
+        ttl: u64,
+        renew: bool,
+    },
+    /// Withdraw one multicast membership immediately.
+    McastLeave {
+        port: PortId,
+        vlan: VlanId,
+        group: MacAddr,
+    },
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScenarioReport {
@@ -46,6 +61,8 @@ pub struct ScenarioReport {
     pub frames: usize,
     pub decisions: Vec<u64>,
     pub egress_ports: Vec<Vec<PortId>>,
+    /// One multicast receipt per frame whose destination was multicast.
+    pub multicast: Vec<Option<MulticastDecision>>,
     pub errors: Vec<String>,
 }
 
@@ -90,6 +107,7 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
                     report
                         .egress_ports
                         .push(r.outputs.iter().map(|o| o.port).collect());
+                    report.multicast.push(r.multicast.clone());
                 }
                 Err(e) => report.errors.push(format!("line {}: {e}", line_no + 1)),
             },
@@ -116,6 +134,22 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
             }
             ScenarioEvent::Stable { epoch } => {
                 bridge.mark_topology_stable(epoch)?;
+            }
+            ScenarioEvent::McastJoin {
+                port,
+                vlan,
+                group,
+                ttl,
+                renew,
+            } => {
+                if renew {
+                    bridge.renew_multicast(vlan, group, port, ttl)?;
+                } else {
+                    bridge.register_multicast(vlan, group, port, ttl)?;
+                }
+            }
+            ScenarioEvent::McastLeave { port, vlan, group } => {
+                bridge.leave_multicast(vlan, group, port);
             }
         }
     }
@@ -169,6 +203,50 @@ fn parse_event(line: &str) -> Result<ScenarioEvent, String> {
         ["stable", epoch] => Ok(ScenarioEvent::Stable {
             epoch: number(epoch, "epoch")?,
         }),
+        ["mcast-join", port_id, vlan_text, group_text, ttl]
+        | ["multicast-join", port_id, vlan_text, group_text, ttl]
+        | ["mcast-register", port_id, vlan_text, group_text, ttl]
+        | ["multicast-register", port_id, vlan_text, group_text, ttl]
+        | ["mcast-add", port_id, vlan_text, group_text, ttl]
+        | ["multicast-add", port_id, vlan_text, group_text, ttl]
+        | ["mcast", "join", port_id, vlan_text, group_text, ttl]
+        | ["multicast", "join", port_id, vlan_text, group_text, ttl]
+        | ["mcast", "register", port_id, vlan_text, group_text, ttl]
+        | ["multicast", "register", port_id, vlan_text, group_text, ttl] => {
+            Ok(ScenarioEvent::McastJoin {
+                port: port(port_id)?,
+                vlan: vlan(vlan_text)?,
+                group: group_mac(group_text)?,
+                ttl: number(ttl, "ttl")?,
+                renew: false,
+            })
+        }
+        ["mcast-renew", port_id, vlan_text, group_text, ttl]
+        | ["multicast-renew", port_id, vlan_text, group_text, ttl]
+        | ["mcast", "renew", port_id, vlan_text, group_text, ttl]
+        | ["multicast", "renew", port_id, vlan_text, group_text, ttl] => {
+            Ok(ScenarioEvent::McastJoin {
+                port: port(port_id)?,
+                vlan: vlan(vlan_text)?,
+                group: group_mac(group_text)?,
+                ttl: number(ttl, "ttl")?,
+                renew: true,
+            })
+        }
+        ["mcast-leave", port_id, vlan_text, group_text]
+        | ["multicast-leave", port_id, vlan_text, group_text]
+        | ["mcast-remove", port_id, vlan_text, group_text]
+        | ["multicast-remove", port_id, vlan_text, group_text]
+        | ["mcast", "leave", port_id, vlan_text, group_text]
+        | ["multicast", "leave", port_id, vlan_text, group_text]
+        | ["mcast", "remove", port_id, vlan_text, group_text]
+        | ["multicast", "remove", port_id, vlan_text, group_text] => {
+            Ok(ScenarioEvent::McastLeave {
+                port: port(port_id)?,
+                vlan: vlan(vlan_text)?,
+                group: group_mac(group_text)?,
+            })
+        }
         _ => Err(format!("unknown event: {line}")),
     }
 }
@@ -180,4 +258,20 @@ fn port(v: &str) -> Result<PortId, String> {
 }
 fn vlan(v: &str) -> Result<VlanId, String> {
     VlanId::new(number(v, "vlan")?).map_err(|e| e.to_string())
+}
+/// Accepts either colon-form MAC (`01:00:5e:00:00:01`) or bare 12-hex
+/// (`01005e000001`), matching the two notations already used by the DSL.
+fn group_mac(value: &str) -> Result<MacAddr, String> {
+    if value.contains(':') {
+        value
+            .parse::<MacAddr>()
+            .map_err(|e| format!("invalid multicast group {value}: {e}"))
+    } else {
+        let bytes =
+            hex_decode(value).map_err(|e| format!("invalid multicast group {value}: {e}"))?;
+        let array: [u8; 6] = bytes
+            .try_into()
+            .map_err(|_| format!("multicast group {value} must be 6 bytes"))?;
+        Ok(MacAddr::new(array))
+    }
 }
