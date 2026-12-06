@@ -17,6 +17,11 @@ pub enum ScenarioEvent {
         allowed: Vec<VlanId>,
         native: Option<VlanId>,
     },
+    Translate {
+        port: PortId,
+        name: String,
+        mappings: Vec<(VlanId, VlanId)>,
+    },
     CaptureAll {
         rule: u64,
         sample_every: u64,
@@ -71,6 +76,15 @@ pub fn run_scenario(bridge: &mut Bridge, input: &str) -> Result<ScenarioReport, 
             } => {
                 bridge.apply_port(
                     PortConfig::trunk(port, name, allowed, native).map_err(BridgeError::Port)?,
+                )?;
+            }
+            ScenarioEvent::Translate {
+                port,
+                name,
+                mappings,
+            } => {
+                bridge.apply_port(
+                    PortConfig::translated(port, name, mappings).map_err(BridgeError::Port)?,
                 )?;
             }
             ScenarioEvent::CaptureAll { rule, sample_every } => {
@@ -145,6 +159,22 @@ fn parse_event(line: &str) -> Result<ScenarioEvent, String> {
                 name: (*name).into(),
                 allowed,
                 native,
+            })
+        }
+        ["translate", id, name, mappings] => {
+            let mappings = mappings
+                .split(',')
+                .map(|pair| {
+                    let (external, domain) = pair
+                        .split_once(':')
+                        .ok_or_else(|| format!("invalid mapping {pair}"))?;
+                    Ok((vlan(external)?, vlan(domain)?))
+                })
+                .collect::<Result<Vec<(VlanId, VlanId)>, String>>()?;
+            Ok(ScenarioEvent::Translate {
+                port: port(id)?,
+                name: (*name).into(),
+                mappings,
             })
         }
         ["capture-all", id, every] => Ok(ScenarioEvent::CaptureAll {

@@ -1,0 +1,11 @@
+# translate <id> <name> <external:domain,...>
+# Two access sites carry bridge domain 10 on different external tags.
+translate 1 site-a 100:10
+translate 2 site-b 200:10
+# A third site reuses external number 100 for a different domain.
+translate 3 site-c 100:20
+capture-all 1 1
+# Broadcast from 02:00:00:00:00:11 tagged 100 at site-a: exits site-b tagged 200.
+frame 1 ffffffffffff0200000000118100006488b5736974652d61
+# The same external number at site-c maps to domain 20 and finds no peers.
+frame 3 ffffffffffff0200000000338100006488b5736974652d63

@@ -259,7 +259,7 @@ impl Bridge {
                 .as_deref()
                 .map(escape)
                 .unwrap_or_else(|| "-".into());
-            match &p.mode{PortMode::Access{vlan}=>out.push_str(&format!("port id={} name={} revision={} up={} mode=access vlan={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,vlan,isolation,p.mirror_ingress as u8,p.mirror_egress as u8)),PortMode::Trunk{allowed,native}=>{let allowed=allowed.iter().map(|v|v.to_string()).collect::<Vec<_>>().join(",");let native=native.map(|v|v.to_string()).unwrap_or_else(||"-".into());out.push_str(&format!("port id={} name={} revision={} up={} mode=trunk allowed={} native={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,allowed,native,isolation,p.mirror_ingress as u8,p.mirror_egress as u8));}}
+            match &p.mode{PortMode::Access{vlan}=>out.push_str(&format!("port id={} name={} revision={} up={} mode=access vlan={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,vlan,isolation,p.mirror_ingress as u8,p.mirror_egress as u8)),PortMode::Trunk{allowed,native}=>{let allowed=allowed.iter().map(|v|v.to_string()).collect::<Vec<_>>().join(",");let native=native.map(|v|v.to_string()).unwrap_or_else(||"-".into());out.push_str(&format!("port id={} name={} revision={} up={} mode=trunk allowed={} native={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,allowed,native,isolation,p.mirror_ingress as u8,p.mirror_egress as u8));},PortMode::Translated{mappings}=>{let map=mappings.iter().map(|(external,domain)|format!("{external}:{domain}")).collect::<Vec<_>>().join(",");out.push_str(&format!("port id={} name={} revision={} up={} mode=translated map={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,map,isolation,p.mirror_ingress as u8,p.mirror_egress as u8));}}
         }
         out.push_str("[fdb]\n");
         out.push_str(&self.fdb.snapshot_v1(self.tick));
@@ -341,6 +341,21 @@ fn restore_ports(bridge: &mut Bridge, value: &str) -> Result<(), BridgeError> {
                     v => Some(VlanId::new(parse(v, "native")?).map_err(BridgeError::Codec)?),
                 };
                 PortMode::trunk(allowed, native).map_err(BridgeError::Port)?
+            }
+            "translated" => {
+                let mappings = req(&f, "map")?
+                    .split(',')
+                    .map(|pair| {
+                        let (external, domain) = pair.split_once(':').ok_or_else(|| {
+                            BridgeError::InvalidSnapshot(format!("invalid mapping {pair}"))
+                        })?;
+                        Ok((
+                            VlanId::new(parse(external, "map")?).map_err(BridgeError::Codec)?,
+                            VlanId::new(parse(domain, "map")?).map_err(BridgeError::Codec)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<(VlanId, VlanId)>, BridgeError>>()?;
+                PortMode::translated(mappings).map_err(BridgeError::Port)?
             }
             v => {
                 return Err(BridgeError::InvalidSnapshot(format!(
@@ -466,8 +481,8 @@ impl Error for BridgeError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::{CaptureRule, PointFilter};
-    use crate::codec::{EthernetFrame, MacAddr, VlanTag};
+    use crate::capture::{CaptureRule, ObservationPoint, PointFilter};
+    use crate::codec::{EthernetFrame, MacAddr, VlanTag, TPID_8021Q};
     fn p(v: u16) -> PortId {
         PortId::new(v).unwrap()
     }
@@ -570,5 +585,151 @@ mod tests {
         let restored = Bridge::restore_v1(BridgeConfig::default(), &snapshot, 100, 5).unwrap();
         assert_eq!(restored.ports().len(), 3);
         assert_eq!(restored.fdb().len(), 1);
+    }
+
+    fn translated_bridge() -> Bridge {
+        let mut b = Bridge::new(BridgeConfig::default()).unwrap();
+        b.apply_port(PortConfig::translated(p(1), "site-a", [(v(100), v(10))]).unwrap())
+            .unwrap();
+        b.apply_port(PortConfig::translated(p(2), "site-b", [(v(200), v(10))]).unwrap())
+            .unwrap();
+        b.apply_port(PortConfig::translated(p(3), "site-c", [(v(100), v(20))]).unwrap())
+            .unwrap();
+        b.apply_port(PortConfig::translated(p(4), "site-d", [(v(300), v(20))]).unwrap())
+            .unwrap();
+        b
+    }
+
+    fn tagged(vid: u16, source: u8) -> Vec<u8> {
+        EthernetFrame::new(
+            MacAddr::BROADCAST,
+            mac(source),
+            Some(VlanTag::new(0, false, vid).unwrap()),
+            0x88b5,
+            vec![1],
+        )
+        .unwrap()
+        .encode(false)
+        .unwrap()
+    }
+
+    #[test]
+    fn two_sites_share_one_domain_with_distinct_external_tags() {
+        let mut b = translated_bridge();
+        let r = b.process(p(1), &tagged(100, 1)).unwrap();
+        assert_eq!(r.vlan, v(10));
+        assert_eq!(r.outputs.len(), 1);
+        assert_eq!(r.outputs[0].port, p(2));
+        assert_eq!(r.outputs[0].frame.tag.unwrap().vid, 200);
+        let wire = &r.outputs[0].bytes;
+        assert_eq!(u16::from_be_bytes([wire[12], wire[13]]), TPID_8021Q);
+        assert_eq!(u16::from_be_bytes([wire[14], wire[15]]) & 0x0fff, 200);
+    }
+
+    #[test]
+    fn colliding_external_numbers_never_cross_learn_or_flood() {
+        let mut b = translated_bridge();
+        b.process(p(1), &tagged(100, 7)).unwrap();
+        b.process(p(3), &tagged(100, 7)).unwrap();
+        let flood = b.process(p(4), &tagged(300, 8)).unwrap();
+        assert_eq!(
+            flood.outputs.iter().map(|o| o.port).collect::<Vec<_>>(),
+            vec![p(3)]
+        );
+        let to_seven = EthernetFrame::new(
+            mac(7),
+            mac(9),
+            Some(VlanTag::new(0, false, 200).unwrap()),
+            0x800,
+            vec![3],
+        )
+        .unwrap()
+        .encode(false)
+        .unwrap();
+        let domain10 = b.process(p(2), &to_seven).unwrap();
+        assert_eq!(domain10.outputs.len(), 1);
+        assert_eq!(domain10.outputs[0].port, p(1));
+        assert_eq!(domain10.outputs[0].frame.tag.unwrap().vid, 100);
+        let to_seven20 = EthernetFrame::new(
+            mac(7),
+            mac(10),
+            Some(VlanTag::new(0, false, 300).unwrap()),
+            0x800,
+            vec![4],
+        )
+        .unwrap()
+        .encode(false)
+        .unwrap();
+        let domain20 = b.process(p(4), &to_seven20).unwrap();
+        assert_eq!(domain20.outputs.len(), 1);
+        assert_eq!(domain20.outputs[0].port, p(3));
+        assert_eq!(domain20.outputs[0].frame.tag.unwrap().vid, 100);
+    }
+
+    #[test]
+    fn undeclared_tag_is_rejected_and_mapping_update_drops_stale_state() {
+        let mut b = translated_bridge();
+        let undeclared = tagged(555, 1);
+        assert!(matches!(
+            b.process(p(1), &undeclared),
+            Err(BridgeError::Port(PortError::UnmappedTag { vid: 555, .. }))
+        ));
+        b.process(p(1), &tagged(100, 1)).unwrap();
+        assert_eq!(b.fdb().len(), 1);
+        let mut updated = PortConfig::translated(p(1), "site-a", [(v(150), v(10))]).unwrap();
+        updated.revision = 2;
+        b.apply_port(updated).unwrap();
+        assert_eq!(b.fdb().len(), 0);
+        assert!(matches!(
+            b.process(p(1), &tagged(100, 1)),
+            Err(BridgeError::Port(PortError::UnmappedTag { vid: 100, .. }))
+        ));
+        let relearned = b.process(p(1), &tagged(150, 1)).unwrap();
+        assert_eq!(relearned.vlan, v(10));
+    }
+
+    #[test]
+    fn mirror_reports_bridge_domain_while_wire_carries_site_tag() {
+        let mut b = translated_bridge();
+        b.replace_capture_rules(vec![CaptureRule {
+            id: 1,
+            enabled: true,
+            point: PointFilter::Both,
+            port: None,
+            vlan: None,
+            sample_every: 1,
+        }])
+        .unwrap();
+        let original = tagged(100, 1);
+        let r = b.process(p(1), &original).unwrap();
+        let records: Vec<_> = b.capture().records().collect();
+        let ingress = records
+            .iter()
+            .find(|record| record.point == ObservationPoint::Ingress)
+            .unwrap();
+        assert_eq!(ingress.vlan, v(10));
+        assert_eq!(ingress.bytes, original);
+        let egress = records
+            .iter()
+            .find(|record| record.point == ObservationPoint::Egress)
+            .unwrap();
+        assert_eq!(egress.vlan, v(10));
+        assert_eq!(egress.bytes, r.outputs[0].bytes);
+        assert!(egress.tagged);
+    }
+
+    #[test]
+    fn snapshot_round_trip_preserves_translated_mappings() {
+        let mut b = translated_bridge();
+        b.process(p(1), &tagged(100, 1)).unwrap();
+        let snapshot = b.snapshot_v1();
+        let restored = Bridge::restore_v1(BridgeConfig::default(), &snapshot, 100, 5).unwrap();
+        assert_eq!(restored.ports().len(), 4);
+        assert_eq!(
+            restored.ports().get(p(1)).unwrap().mode,
+            PortMode::translated([(v(100), v(10))]).unwrap()
+        );
+        assert!(restored.ports().get(p(2)).unwrap().mode.carries(v(10)));
+        assert!(!restored.ports().get(p(2)).unwrap().mode.carries(v(20)));
     }
 }

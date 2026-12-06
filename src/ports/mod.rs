@@ -35,6 +35,15 @@ pub enum PortMode {
         allowed: BTreeSet<VlanId>,
         native: Option<VlanId>,
     },
+    /// Per-port VLAN translation: each declared external wire tag maps to an
+    /// internal bridge domain (itself expressed as a VLAN id). Two sites may
+    /// carry the same domain on different external tags, and identical
+    /// external numbers on different ports stay isolated because learning and
+    /// flooding key on the internal domain. Each domain may be mapped by at
+    /// most one external tag per port so egress rewriting is unambiguous.
+    Translated {
+        mappings: BTreeMap<VlanId, VlanId>,
+    },
 }
 
 impl PortMode {
@@ -56,12 +65,35 @@ impl PortMode {
         Ok(Self::Trunk { allowed, native })
     }
 
+    pub fn translated<I>(mappings: I) -> Result<Self, PortError>
+    where
+        I: IntoIterator<Item = (VlanId, VlanId)>,
+    {
+        let mappings: BTreeMap<VlanId, VlanId> = mappings.into_iter().collect();
+        validate_mappings(&mappings)?;
+        Ok(Self::Translated { mappings })
+    }
+
     pub fn carries(&self, vlan: VlanId) -> bool {
         match self {
             Self::Access { vlan: access } => *access == vlan,
             Self::Trunk { allowed, .. } => allowed.contains(&vlan),
+            Self::Translated { mappings } => mappings.values().any(|domain| *domain == vlan),
         }
     }
+}
+
+fn validate_mappings(mappings: &BTreeMap<VlanId, VlanId>) -> Result<(), PortError> {
+    if mappings.is_empty() {
+        return Err(PortError::EmptyMappingSet);
+    }
+    let mut domains = BTreeSet::new();
+    for domain in mappings.values() {
+        if !domains.insert(*domain) {
+            return Err(PortError::DuplicateMappedDomain(*domain));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +140,23 @@ impl PortConfig {
         })
     }
 
+    pub fn translated(
+        id: PortId,
+        name: impl Into<String>,
+        mappings: impl IntoIterator<Item = (VlanId, VlanId)>,
+    ) -> Result<Self, PortError> {
+        Ok(Self {
+            id,
+            name: name.into(),
+            revision: 1,
+            admin_up: true,
+            mode: PortMode::translated(mappings)?,
+            isolation_group: None,
+            mirror_ingress: false,
+            mirror_egress: false,
+        })
+    }
+
     pub fn validate(&self) -> Result<(), PortError> {
         if self.name.trim().is_empty() {
             return Err(PortError::EmptyName(self.id));
@@ -129,6 +178,9 @@ impl PortConfig {
             if native.is_some_and(|vlan| !allowed.contains(&vlan)) {
                 return Err(PortError::NativeNotAllowed(native.unwrap()));
             }
+        }
+        if let PortMode::Translated { mappings } = &self.mode {
+            validate_mappings(mappings)?;
         }
         Ok(())
     }
@@ -268,6 +320,26 @@ impl PortTable {
                 }
                 (vlan, tag.pcp, tag.dei, true)
             }
+            (PortMode::Translated { .. }, None) => {
+                return Err(PortError::UntaggedOnMapped(ingress))
+            }
+            (PortMode::Translated { .. }, Some(tag)) if tag.vid == 0 => {
+                return Err(PortError::UnmappedTag {
+                    port: ingress,
+                    vid: tag.vid,
+                })
+            }
+            (PortMode::Translated { mappings }, Some(tag)) => {
+                let external = VlanId::new(tag.vid).map_err(PortError::Codec)?;
+                let domain = mappings
+                    .get(&external)
+                    .copied()
+                    .ok_or(PortError::UnmappedTag {
+                        port: ingress,
+                        vid: tag.vid,
+                    })?;
+                (domain, tag.pcp, tag.dei, true)
+            }
         };
         Ok(ClassifiedFrame {
             frame: frame.with_tag(None),
@@ -321,6 +393,21 @@ impl PortTable {
                         .map_err(PortError::Codec)?,
                     )
                 }
+            }
+            PortMode::Translated { mappings } => {
+                let external = mappings
+                    .iter()
+                    .find(|(_, domain)| **domain == classified.vlan)
+                    .map(|(external, _)| *external)
+                    .ok_or(PortError::VlanNotAllowed(egress, classified.vlan))?;
+                Some(
+                    VlanTag::new(
+                        classified.priority,
+                        classified.drop_eligible,
+                        external.get(),
+                    )
+                    .map_err(PortError::Codec)?,
+                )
             }
         };
         Ok(EgressFrame {
@@ -382,6 +469,13 @@ pub enum PortError {
     MissingNativeVlan(PortId),
     PriorityTagWithoutNative(PortId),
     VlanNotAllowed(PortId, VlanId),
+    EmptyMappingSet,
+    DuplicateMappedDomain(VlanId),
+    UntaggedOnMapped(PortId),
+    UnmappedTag {
+        port: PortId,
+        vid: u16,
+    },
     TableChanged {
         expected: u64,
         actual: u64,
@@ -430,6 +524,20 @@ impl Display for PortError {
             }
             Self::VlanNotAllowed(port, vlan) => {
                 write!(f, "VLAN {vlan} is not carried by port {port}")
+            }
+            Self::EmptyMappingSet => write!(f, "translated port declares no tag mappings"),
+            Self::DuplicateMappedDomain(vlan) => write!(
+                f,
+                "bridge domain {vlan} is mapped by multiple external tags on one port"
+            ),
+            Self::UntaggedOnMapped(port) => {
+                write!(
+                    f,
+                    "untagged ingress on mapped port {port} has no declared bridge domain"
+                )
+            }
+            Self::UnmappedTag { port, vid } => {
+                write!(f, "tag {vid} is not declared on mapped port {port}")
             }
             Self::TableChanged { expected, actual } => write!(
                 f,
@@ -514,5 +622,98 @@ mod tests {
         table.apply(left).unwrap();
         table.apply(right).unwrap();
         assert!(!table.may_communicate(port(1), port(2)).unwrap());
+    }
+
+    #[test]
+    fn translated_ports_share_one_domain_on_different_external_tags() {
+        let mut table = PortTable::new();
+        table
+            .apply(PortConfig::translated(port(1), "site-a", [(vlan(100), vlan(10))]).unwrap())
+            .unwrap();
+        table
+            .apply(PortConfig::translated(port(2), "site-b", [(vlan(200), vlan(10))]).unwrap())
+            .unwrap();
+        let classified = table
+            .classify_ingress(port(1), frame(Some(VlanTag::new(0, false, 100).unwrap())))
+            .unwrap();
+        assert_eq!(classified.vlan, vlan(10));
+        assert!(classified.ingress_was_tagged);
+        assert!(classified.frame.tag.is_none());
+        let outgoing = table
+            .encode_egress(&classified, port(2), table.generation())
+            .unwrap();
+        assert_eq!(outgoing.frame.tag.unwrap().vid, 200);
+        let back = table.classify_ingress(port(2), outgoing.frame).unwrap();
+        assert_eq!(back.vlan, vlan(10));
+        assert_eq!(
+            table
+                .encode_egress(&back, port(1), table.generation())
+                .unwrap()
+                .frame
+                .tag
+                .unwrap()
+                .vid,
+            100
+        );
+    }
+
+    #[test]
+    fn translated_port_rejects_undeclared_untagged_and_priority_frames() {
+        let mut table = PortTable::new();
+        table
+            .apply(PortConfig::translated(port(1), "site-a", [(vlan(100), vlan(10))]).unwrap())
+            .unwrap();
+        assert!(matches!(
+            table.classify_ingress(port(1), frame(Some(VlanTag::new(0, false, 555).unwrap()))),
+            Err(PortError::UnmappedTag { vid: 555, .. })
+        ));
+        assert!(matches!(
+            table.classify_ingress(port(1), frame(None)),
+            Err(PortError::UntaggedOnMapped(p)) if p == port(1)
+        ));
+        assert!(matches!(
+            table.classify_ingress(port(1), frame(Some(VlanTag::new(7, false, 0).unwrap()))),
+            Err(PortError::UnmappedTag { vid: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn translated_mappings_need_unique_domains() {
+        assert!(matches!(
+            PortMode::translated(Vec::<(VlanId, VlanId)>::new()),
+            Err(PortError::EmptyMappingSet)
+        ));
+        assert!(matches!(
+            PortMode::translated([(vlan(100), vlan(10)), (vlan(200), vlan(10))]),
+            Err(PortError::DuplicateMappedDomain(d)) if d == vlan(10)
+        ));
+        let mut config =
+            PortConfig::translated(port(1), "site-a", [(vlan(100), vlan(10))]).unwrap();
+        config.mode = PortMode::Translated {
+            mappings: [(vlan(100), vlan(10)), (vlan(200), vlan(10))]
+                .into_iter()
+                .collect(),
+        };
+        let mut table = PortTable::new();
+        assert!(matches!(
+            table.apply(config),
+            Err(PortError::DuplicateMappedDomain(d)) if d == vlan(10)
+        ));
+    }
+
+    #[test]
+    fn same_external_number_on_two_ports_stays_in_separate_domains() {
+        let mut table = PortTable::new();
+        table
+            .apply(PortConfig::translated(port(1), "site-a", [(vlan(100), vlan(10))]).unwrap())
+            .unwrap();
+        table
+            .apply(PortConfig::translated(port(2), "site-c", [(vlan(100), vlan(20))]).unwrap())
+            .unwrap();
+        let tagged = frame(Some(VlanTag::new(0, false, 100).unwrap()));
+        let a = table.classify_ingress(port(1), tagged.clone()).unwrap();
+        let c = table.classify_ingress(port(2), tagged).unwrap();
+        assert_eq!(a.vlan, vlan(10));
+        assert_eq!(c.vlan, vlan(20));
     }
 }

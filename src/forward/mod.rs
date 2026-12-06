@@ -407,4 +407,63 @@ mod tests {
             Err(ForwardError::TopologyGenerationChanged { .. })
         ));
     }
+
+    fn mapped_setup() -> (PortTable, Topology, ForwardingDatabase) {
+        let mut ports = PortTable::new();
+        ports
+            .apply(PortConfig::translated(p(1), "site-a", [(v(100), v(10))]).unwrap())
+            .unwrap();
+        ports
+            .apply(PortConfig::translated(p(2), "site-b", [(v(200), v(10))]).unwrap())
+            .unwrap();
+        ports
+            .apply(PortConfig::translated(p(3), "site-c", [(v(100), v(20))]).unwrap())
+            .unwrap();
+        let mut topology = Topology::new();
+        for id in 1..=3 {
+            topology.ensure_forwarding(p(id));
+        }
+        let fdb = ForwardingDatabase::new(LearningPolicy::default()).unwrap();
+        (ports, topology, fdb)
+    }
+
+    fn tagged_broadcast(vid: u16) -> EthernetFrame {
+        EthernetFrame::new(
+            MacAddr::BROADCAST,
+            mac(1),
+            Some(crate::codec::VlanTag::new(0, false, vid).unwrap()),
+            0x800,
+            vec![1],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn domains_with_same_external_number_do_not_flood_each_other() {
+        let (ports, topology, fdb) = mapped_setup();
+        let c = ports.classify_ingress(p(1), tagged_broadcast(100)).unwrap();
+        let plan = Planner::new().plan(&c, &ports, &fdb, &topology, 1).unwrap();
+        assert_eq!(plan.vlan, v(10));
+        assert_eq!(plan.egress, vec![p(2)]);
+        let c = ports.classify_ingress(p(3), tagged_broadcast(100)).unwrap();
+        let plan = Planner::new().plan(&c, &ports, &fdb, &topology, 2).unwrap();
+        assert_eq!(plan.vlan, v(20));
+        assert!(plan.egress.is_empty());
+    }
+
+    #[test]
+    fn materialization_rejects_mapping_update() {
+        let (mut ports, topology, fdb) = mapped_setup();
+        let c = ports.classify_ingress(p(1), tagged_broadcast(100)).unwrap();
+        let mut planner = Planner::new();
+        let plan = planner.plan(&c, &ports, &fdb, &topology, 1).unwrap();
+        assert_eq!(plan.egress, vec![p(2)]);
+        let mut updated = PortConfig::translated(p(2), "site-b", [(v(250), v(10))]).unwrap();
+        updated.revision = 2;
+        ports.apply(updated).unwrap();
+        assert!(matches!(
+            planner.materialize(&plan, &c, &ports, &topology, &fdb, false),
+            Err(ForwardError::PortGenerationChanged { .. })
+        ));
+    }
 }
