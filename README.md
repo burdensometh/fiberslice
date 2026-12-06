@@ -12,6 +12,8 @@ cargo run -- demo
 cargo run -- loopback-demo
 cargo run -- scenario examples/basic.scenario
 cargo run -- snapshot-demo /tmp/fiberslice-v1.txt
+cargo run -- snapshot-v2-demo /tmp/fiberslice-v2.txt
+cargo run -- migrate /tmp/fiberslice-v1.txt
 cargo run -- restore /tmp/fiberslice-v1.txt 5
 cargo run --release -- workload 2000 200000 10000
 ```
@@ -28,7 +30,9 @@ cargo run --release -- workload 2000 200000 10000
 - A plan binds the port-table generation, topology generation and FDB revision. Materialization fails instead of emitting a stale mixture after any of those authorities changes.
 - Blocking/down ports cannot learn or forward. Moving a port out of forwarding invalidates dynamic records that point at it.
 - Capture records the actual ingress or egress bytes. Capacity and record-size loss are counted; capture backpressure does not roll back forwarding.
-- The text v1 snapshot is produced and consumed by the same production entry. Known downtime is charged against dynamic FDB lifetime during restore.
+- The text snapshots come in two generations and are produced and consumed by the same production entry. `restore` auto-detects the generation from the header, so existing v1 samples keep working. The v2 FDB section additionally persists the learning-policy revision, each entry's own revision, and an integrity footer (`entries` count plus CRC-32) that rejects truncated or half-written files.
+- `migrate <file>` converts a v1 snapshot to v2 in place. The complete v2 text is written to a same-directory temporary file, fsynced, then atomically renamed over the original; an interrupted migration therefore leaves either the still-readable v1 or a complete v2, never a torn file. Migrating an existing v2 file is a no-op.
+- Known downtime is charged against dynamic FDB lifetime (remaining TTL) and remaining hold-down time during restore. Static entries carry no TTL and are unaffected. A dynamic record whose TTL is fully consumed by the outage ages out instead of being restored.
 
 All examples use locally generated MAC addresses and synthetic VLANs. The project contains no packet sniffer, privileged interface control, credential handling, or external network target.
 

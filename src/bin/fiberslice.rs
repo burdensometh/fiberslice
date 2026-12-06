@@ -1,4 +1,6 @@
-use fiberslice::bridge::{deliver_over_loopback, run_scenario, run_workload, WorkloadConfig};
+use fiberslice::bridge::{
+    deliver_over_loopback, run_scenario, run_workload, MigrationOutcome, WorkloadConfig,
+};
 use fiberslice::capture::{CaptureRule, PointFilter};
 use fiberslice::codec::{hex_encode, EthernetFrame, MacAddr, VlanId};
 use fiberslice::ports::{PortConfig, PortId};
@@ -45,9 +47,34 @@ fn run() -> Result<(), BridgeError> {
             println!("wrote v1 snapshot to {path}");
             Ok(())
         }
+        [command, path] if command == "snapshot-v2-demo" => {
+            let mut bridge = make_bridge()?;
+            let _ = send_broadcast(&mut bridge)?;
+            fs::write(path, bridge.snapshot_v2()).map_err(|e| BridgeError::Io(e.to_string()))?;
+            println!("wrote v2 snapshot to {path}");
+            Ok(())
+        }
+        [command, path] if command == "migrate" => {
+            // Crash-safe in-place v1 -> v2 migration. A v2 file is left alone.
+            match Bridge::migrate_snapshot_file(path)? {
+                MigrationOutcome::Migrated => {
+                    println!("migrated {path} to a complete v2 snapshot");
+                }
+                MigrationOutcome::AlreadyV2 => {
+                    println!("{path} is already a v2 snapshot; no change");
+                }
+            }
+            Ok(())
+        }
         [command, path, downtime] if command == "restore" => {
             let snapshot = fs::read_to_string(path).map_err(|e| BridgeError::Io(e.to_string()))?;
-            let bridge = Bridge::restore_v1(
+            let format = if snapshot.starts_with("fiberslice-bridge-v2") {
+                "v2"
+            } else {
+                "v1"
+            };
+            // Restore auto-detects the snapshot generation from its header.
+            let bridge = Bridge::restore(
                 Default::default(),
                 &snapshot,
                 1000,
@@ -56,8 +83,9 @@ fn run() -> Result<(), BridgeError> {
                     .map_err(|_| BridgeError::Scenario("invalid downtime".into()))?,
             )?;
             println!(
-                "restored tick={} ports={} fdb={} topology_epoch={} capture_sequence={}",
+                "restored format={format} tick={} policy_revision={} ports={} fdb={} topology_epoch={} capture_sequence={}",
                 bridge.tick(),
+                bridge.fdb().policy_revision(),
                 bridge.ports().len(),
                 bridge.fdb().len(),
                 bridge.topology().applied_epoch(),
@@ -79,7 +107,7 @@ fn run() -> Result<(), BridgeError> {
                 .map_err(|_| BridgeError::Scenario("invalid lookups".into()))?,
         }),
         _ => {
-            println!("FiberSlice VLAN bridge lab\n\nusage:\n  fiberslice demo\n  fiberslice loopback-demo\n  fiberslice scenario <file>\n  fiberslice snapshot-demo <file>\n  fiberslice restore <file> <downtime_ticks>\n  fiberslice workload [ports fdb_entries lookups]");
+            println!("FiberSlice VLAN bridge lab\n\nusage:\n  fiberslice demo\n  fiberslice loopback-demo\n  fiberslice scenario <file>\n  fiberslice snapshot-demo <file>\n  fiberslice snapshot-v2-demo <file>\n  fiberslice migrate <file>\n  fiberslice restore <file> <downtime_ticks>\n  fiberslice workload [ports fdb_entries lookups]");
             Ok(())
         }
     }

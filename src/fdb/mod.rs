@@ -80,6 +80,7 @@ pub struct LearningPolicy {
     pub move_window_ticks: u64,
     pub move_limit: u32,
     pub hold_down_ticks: u64,
+    pub revision: u64,
 }
 
 impl Default for LearningPolicy {
@@ -89,11 +90,15 @@ impl Default for LearningPolicy {
             move_window_ticks: 30,
             move_limit: 3,
             hold_down_ticks: 60,
+            revision: 1,
         }
     }
 }
 
 impl LearningPolicy {
+    /// Revision recorded by v1 snapshots, which predate policy revisions.
+    pub const V1_REVISION: u64 = 1;
+
     pub fn validate(&self) -> Result<(), FdbError> {
         if self.aging_ticks == 0 {
             return Err(FdbError::InvalidPolicy(
@@ -113,6 +118,11 @@ impl LearningPolicy {
         if self.hold_down_ticks == 0 {
             return Err(FdbError::InvalidPolicy(
                 "hold_down_ticks must be positive".into(),
+            ));
+        }
+        if self.revision == 0 {
+            return Err(FdbError::InvalidPolicy(
+                "policy revision must be positive".into(),
             ));
         }
         Ok(())
@@ -159,6 +169,10 @@ pub struct ForwardingDatabase {
     revision: u64,
     entries: BTreeMap<FdbKey, FdbEntry>,
     by_port: BTreeMap<PortId, BTreeSet<FdbKey>>,
+    /// Number of entry records carried by the snapshot the database was
+    /// restored from; zero for databases built in-process. Used to verify the
+    /// v2 integrity footer independently of downtime-driven aging.
+    restored_entry_count: u64,
 }
 
 impl ForwardingDatabase {
@@ -169,6 +183,7 @@ impl ForwardingDatabase {
             revision: 0,
             entries: BTreeMap::new(),
             by_port: BTreeMap::new(),
+            restored_entry_count: 0,
         })
     }
 
@@ -177,6 +192,26 @@ impl ForwardingDatabase {
     }
     pub fn policy(&self) -> &LearningPolicy {
         &self.policy
+    }
+    pub fn policy_revision(&self) -> u64 {
+        self.policy.revision
+    }
+
+    /// Install a revised learning policy. The new policy must be valid and its
+    /// revision must be strictly newer than the current one. The FDB head
+    /// revision advances too, so any plan bound to the old revision fails to
+    /// materialize instead of mixing generations.
+    pub fn replace_policy(&mut self, policy: LearningPolicy) -> Result<u64, FdbError> {
+        policy.validate()?;
+        if policy.revision <= self.policy.revision {
+            return Err(FdbError::StalePolicyRevision {
+                current: self.policy.revision,
+                offered: policy.revision,
+            });
+        }
+        self.policy = policy;
+        self.revision = self.revision.saturating_add(1);
+        Ok(self.revision)
     }
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -477,6 +512,67 @@ impl ForwardingDatabase {
         output
     }
 
+    /// v2 snapshot. Like v1 it stores remaining lifetime (`ttl`) and remaining
+    /// hold-down time (`hold`) relative to `now`, and adds the policy revision
+    /// and each entry's own revision. A footer with an entry count and CRC-32
+    /// lets the reader reject truncated or half-written files outright.
+    pub fn snapshot_v2(&self, now: u64) -> String {
+        let mut output = format!(
+            "fiberslice-fdb-v2 now={now} revision={} policy_revision={} aging={} move_window={} move_limit={} hold={}\n",
+            self.revision,
+            self.policy.revision,
+            self.policy.aging_ticks,
+            self.policy.move_window_ticks,
+            self.policy.move_limit,
+            self.policy.hold_down_ticks
+        );
+        for entry in self.entries.values() {
+            let ttl = entry
+                .expires_at
+                .map(|end| end.saturating_sub(now))
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into());
+            let hold = match entry.state {
+                EntryState::Active => "-".into(),
+                EntryState::HeldDown { until } => until.saturating_sub(now).to_string(),
+            };
+            output.push_str(&format!(
+                "entry vlan={} mac={} port={} kind={} age={} ttl={} moves={} hold={} topo={} erev={}\n",
+                entry.key.vlan,
+                entry.key.mac,
+                entry.port,
+                entry.kind,
+                now.saturating_sub(entry.first_seen),
+                ttl,
+                entry.move_count,
+                hold,
+                entry.topology_epoch,
+                entry.revision
+            ));
+        }
+        output.push_str(&format!(
+            "fiberslice-fdb-v2-end entries={} crc32={:08x}\n",
+            self.entries.len(),
+            crc32(output.as_bytes())
+        ));
+        output
+    }
+
+    /// Read either a v1 or v2 FDB snapshot, dispatching on the header token.
+    /// Known downtime is charged against dynamic entry lifetime and hold-down
+    /// remaining time; static entries are unaffected.
+    pub fn restore(snapshot: &str, restored_now: u64, downtime: u64) -> Result<Self, FdbError> {
+        let header = snapshot
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .ok_or_else(|| FdbError::InvalidSnapshot("missing header".into()))?;
+        if header.starts_with("fiberslice-fdb-v2") {
+            Self::restore_v2(snapshot, restored_now, downtime)
+        } else {
+            Self::restore_v1(snapshot, restored_now, downtime)
+        }
+    }
+
     pub fn restore_v1(snapshot: &str, restored_now: u64, downtime: u64) -> Result<Self, FdbError> {
         let mut lines = snapshot.lines();
         let header = lines
@@ -488,55 +584,249 @@ impl ForwardingDatabase {
             move_window_ticks: number(&fields, "move_window")?,
             move_limit: number(&fields, "move_limit")?,
             hold_down_ticks: number(&fields, "hold")?,
+            revision: LearningPolicy::V1_REVISION,
         };
+        let head_revision: u64 = number(&fields, "revision")?;
+        let records = lines
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| parse_record(line, SnapshotVersion::V1));
+        Self::build_from_records(policy, head_revision, records, restored_now, downtime)
+    }
+
+    pub fn restore_v2(snapshot: &str, restored_now: u64, downtime: u64) -> Result<Self, FdbError> {
+        // The CRC covers every byte up to but excluding the footer line, so a
+        // torn write (missing/short footer, altered body) fails verification.
+        let footer_marker = "fiberslice-fdb-v2-end";
+        let footer_start = snapshot
+            .find(footer_marker)
+            .ok_or_else(|| FdbError::InvalidSnapshot("missing v2 integrity footer".into()))?;
+        let footer = snapshot[footer_start..].lines().next().unwrap_or_default();
+        let footer_fields = parse_fields(footer, footer_marker)?;
+        let expected_count: u64 = number(&footer_fields, "entries")?;
+        let expected_crc: u32 = u32::from_str_radix(
+            footer_fields
+                .get("crc32")
+                .ok_or_else(|| FdbError::InvalidSnapshot("missing crc32".into()))?,
+            16,
+        )
+        .map_err(|_| FdbError::InvalidSnapshot("invalid crc32".into()))?;
+        let body = &snapshot[..footer_start];
+        if crc32(body.as_bytes()) != expected_crc {
+            return Err(FdbError::InvalidSnapshot(
+                "v2 checksum mismatch; snapshot is incomplete or corrupt".into(),
+            ));
+        }
+        let mut lines = body.lines();
+        let header = lines
+            .next()
+            .ok_or_else(|| FdbError::InvalidSnapshot("missing header".into()))?;
+        let fields = parse_fields(header, "fiberslice-fdb-v2")?;
+        let policy = LearningPolicy {
+            aging_ticks: number(&fields, "aging")?,
+            move_window_ticks: number(&fields, "move_window")?,
+            move_limit: number(&fields, "move_limit")?,
+            hold_down_ticks: number(&fields, "hold")?,
+            revision: number(&fields, "policy_revision")?,
+        };
+        let head_revision: u64 = number(&fields, "revision")?;
+        let records = lines
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| parse_record(line, SnapshotVersion::V2));
+        let db = Self::build_from_records(policy, head_revision, records, restored_now, downtime)?;
+        // The footer describes the number of entry records physically carried
+        // by the body (before downtime aging removes any). Downtime can legitimately
+        // shrink the live set, so it must not be compared against this count.
+        if db.restored_entry_count != expected_count {
+            return Err(FdbError::InvalidSnapshot(format!(
+                "v2 footer announces {expected_count} entries but {} were carried",
+                db.restored_entry_count
+            )));
+        }
+        Ok(db)
+    }
+
+    fn build_from_records<I>(
+        policy: LearningPolicy,
+        head_revision: u64,
+        records: I,
+        restored_now: u64,
+        downtime: u64,
+    ) -> Result<Self, FdbError>
+    where
+        I: Iterator<Item = Result<SnapshotRecord, FdbError>>,
+    {
         let mut db = Self::new(policy)?;
-        db.revision = number(&fields, "revision")?;
-        for line in lines.filter(|line| !line.trim().is_empty()) {
-            let fields = parse_fields(line, "entry")?;
-            let vlan = VlanId::new(number(&fields, "vlan")?)
-                .map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?;
-            let mac = fields
-                .get("mac")
-                .ok_or_else(|| FdbError::InvalidSnapshot("missing mac".into()))?
-                .parse()
-                .map_err(|error: crate::codec::CodecError| {
-                    FdbError::InvalidSnapshot(error.to_string())
-                })?;
-            let port = PortId::new(number(&fields, "port")?)
-                .map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?;
-            let kind: EntryKind = fields
-                .get("kind")
-                .ok_or_else(|| FdbError::InvalidSnapshot("missing kind".into()))?
-                .parse()?;
-            let age: u64 = number(&fields, "age")?;
-            let ttl = optional_number(&fields, "ttl")?.map(|left| left.saturating_sub(downtime));
-            if kind == EntryKind::Dynamic && ttl == Some(0) {
+        db.revision = head_revision;
+        let mut carried = 0u64;
+        for parsed in records {
+            let record = parsed?;
+            carried += 1;
+            // Downtime burns dynamic lifetime. A record whose remaining TTL is
+            // fully consumed during the outage has aged out and is dropped.
+            let ttl = record.ttl.map(|left| left.saturating_sub(downtime));
+            if record.kind == EntryKind::Dynamic && ttl == Some(0) {
                 continue;
             }
-            let hold = optional_number(&fields, "hold")?.map(|left| left.saturating_sub(downtime));
-            let key = FdbKey::new(vlan, mac);
+            // Hold-down remaining time counts down through the outage too; a
+            // hold that elapsed while offline restores as Active.
+            let hold = record.hold.map(|left| left.saturating_sub(downtime));
+            let key = FdbKey::new(record.vlan, record.mac);
+            if db.entries.contains_key(&key) {
+                return Err(FdbError::InvalidSnapshot(format!(
+                    "duplicate entry for vlan={} mac={}",
+                    record.vlan, record.mac
+                )));
+            }
             let entry = FdbEntry {
                 key,
-                port,
-                kind,
+                port: record.port,
+                kind: record.kind,
                 state: hold
                     .filter(|left| *left > 0)
                     .map(|left| EntryState::HeldDown {
                         until: restored_now.saturating_add(left),
                     })
                     .unwrap_or(EntryState::Active),
-                first_seen: restored_now.saturating_sub(age.saturating_add(downtime)),
+                first_seen: restored_now.saturating_sub(record.age.saturating_add(downtime)),
                 last_seen: restored_now,
                 expires_at: ttl.map(|left| restored_now.saturating_add(left)),
-                move_count: number(&fields, "moves")?,
-                revision: db.revision,
-                topology_epoch: number(&fields, "topo")?,
+                move_count: record.move_count,
+                revision: record.entry_revision.unwrap_or(head_revision),
+                topology_epoch: record.topology_epoch,
             };
             db.entries.insert(key, entry);
-            db.by_port.entry(port).or_default().insert(key);
+            db.by_port.entry(record.port).or_default().insert(key);
         }
+        db.restored_entry_count = carried;
         Ok(db)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SnapshotVersion {
+    V1,
+    V2,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotRecord {
+    vlan: VlanId,
+    mac: MacAddr,
+    port: PortId,
+    kind: EntryKind,
+    age: u64,
+    ttl: Option<u64>,
+    move_count: u32,
+    hold: Option<u64>,
+    topology_epoch: u64,
+    entry_revision: Option<u64>,
+}
+
+fn parse_record(line: &str, version: SnapshotVersion) -> Result<SnapshotRecord, FdbError> {
+    let fields = parse_fields(line, "entry")?;
+    let vlan = VlanId::new(number(&fields, "vlan")?)
+        .map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?;
+    let mac = fields
+        .get("mac")
+        .ok_or_else(|| FdbError::InvalidSnapshot("missing mac".into()))?
+        .parse()
+        .map_err(|error: crate::codec::CodecError| FdbError::InvalidSnapshot(error.to_string()))?;
+    let port = PortId::new(number(&fields, "port")?)
+        .map_err(|error| FdbError::InvalidSnapshot(error.to_string()))?;
+    let kind: EntryKind = fields
+        .get("kind")
+        .ok_or_else(|| FdbError::InvalidSnapshot("missing kind".into()))?
+        .parse()?;
+    let entry_revision = match version {
+        SnapshotVersion::V2 => Some(number(&fields, "erev")?),
+        SnapshotVersion::V1 => None,
+    };
+    Ok(SnapshotRecord {
+        vlan,
+        mac,
+        port,
+        kind,
+        age: number(&fields, "age")?,
+        ttl: optional_number(&fields, "ttl")?,
+        move_count: number(&fields, "moves")?,
+        hold: optional_number(&fields, "hold")?,
+        topology_epoch: number(&fields, "topo")?,
+        entry_revision,
+    })
+}
+
+/// CRC-32 (IEEE 802.3 polynomial, reflected) used by the v2 integrity footer.
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0xedb8_8320
+            };
+        }
+    }
+    !crc
+}
+
+/// Structural v1 -> v2 text migration for an FDB snapshot section. v2 text is
+/// returned unchanged so the operation is idempotent. Values are re-emitted
+/// verbatim; the policy revision is set to the implicit v1 revision and each
+/// entry revision to the FDB head revision, matching v1 restore semantics.
+/// Downtime is deliberately not applied here — it is a restore-time input.
+pub fn migrate_text_v1_to_v2(fdb: &str) -> Result<String, FdbError> {
+    let header = fdb
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| FdbError::InvalidSnapshot("missing fdb header".into()))?;
+    if header.starts_with("fiberslice-fdb-v2") {
+        return Ok(fdb.to_owned());
+    }
+    let fields = parse_fields(header, "fiberslice-fdb-v1")?;
+    let now: u64 = number(&fields, "now")?;
+    let revision: u64 = number(&fields, "revision")?;
+    let aging: u64 = number(&fields, "aging")?;
+    let move_window: u64 = number(&fields, "move_window")?;
+    let move_limit: u32 = number(&fields, "move_limit")?;
+    let hold: u64 = number(&fields, "hold")?;
+    let mut output = format!(
+        "fiberslice-fdb-v2 now={now} revision={revision} policy_revision={} aging={aging} move_window={move_window} move_limit={move_limit} hold={hold}\n",
+        LearningPolicy::V1_REVISION
+    );
+    let mut entries = 0u64;
+    for line in fdb.lines().skip(1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry = parse_fields(line, "entry")?;
+        output.push_str(&format!(
+            "entry vlan={} mac={} port={} kind={} age={} ttl={} moves={} hold={} topo={} erev={revision}\n",
+            req_field(&entry, "vlan")?,
+            req_field(&entry, "mac")?,
+            req_field(&entry, "port")?,
+            req_field(&entry, "kind")?,
+            req_field(&entry, "age")?,
+            req_field(&entry, "ttl")?,
+            req_field(&entry, "moves")?,
+            req_field(&entry, "hold")?,
+            req_field(&entry, "topo")?,
+        ));
+        entries += 1;
+    }
+    output.push_str(&format!(
+        "fiberslice-fdb-v2-end entries={entries} crc32={:08x}\n",
+        crc32(output.as_bytes())
+    ));
+    Ok(output)
+}
+
+fn req_field<'a>(fields: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, FdbError> {
+    fields
+        .get(key)
+        .map(String::as_str)
+        .ok_or_else(|| FdbError::InvalidSnapshot(format!("missing {key}")))
 }
 
 fn parse_fields(line: &str, prefix: &str) -> Result<BTreeMap<String, String>, FdbError> {
@@ -585,6 +875,10 @@ pub enum FdbError {
         existing: PortId,
         offered: PortId,
     },
+    StalePolicyRevision {
+        current: u64,
+        offered: u64,
+    },
     InvalidSnapshot(String),
 }
 impl Display for FdbError {
@@ -601,7 +895,11 @@ impl Display for FdbError {
                 "static {} on VLAN {} belongs to port {}, not {}",
                 key.mac, key.vlan, existing, offered
             ),
-            Self::InvalidSnapshot(message) => write!(f, "invalid FDB v1 snapshot: {message}"),
+            Self::StalePolicyRevision { current, offered } => write!(
+                f,
+                "policy revision {offered} is not newer than current revision {current}"
+            ),
+            Self::InvalidSnapshot(message) => write!(f, "invalid FDB snapshot: {message}"),
         }
     }
 }
@@ -668,5 +966,196 @@ mod tests {
             restored.lookup(vlan(10), mac(1), 1_005),
             LookupDisposition::Expired(_)
         ));
+    }
+
+    #[test]
+    fn v2_round_trip_preserves_policy_and_entry_revisions() {
+        let mut db = ForwardingDatabase::new(LearningPolicy {
+            aging_ticks: 25,
+            revision: 4,
+            ..LearningPolicy::default()
+        })
+        .unwrap();
+        db.learn(vlan(10), mac(1), port(1), 100, 7).unwrap();
+        db.install_static(FdbKey::new(vlan(10), mac(2)), port(2), 101, 7)
+            .unwrap();
+        let snapshot = db.snapshot_v2(110);
+        // Restore at the same clock position with zero downtime: absolute
+        // timestamps must survive byte-for-byte.
+        let restored = ForwardingDatabase::restore_v2(&snapshot, 110, 0).unwrap();
+        assert_eq!(restored.policy_revision(), 4);
+        assert_eq!(restored.revision(), db.revision());
+        assert_eq!(restored.len(), 2);
+        let key = FdbKey::new(vlan(10), mac(1));
+        let dynamic = restored.get(key).unwrap();
+        let original_dynamic = db.get(key).unwrap();
+        assert_eq!(dynamic.revision, original_dynamic.revision);
+        assert_eq!(dynamic.expires_at, original_dynamic.expires_at);
+        assert_eq!(dynamic.first_seen, original_dynamic.first_seen);
+        let static_entry = restored.get(FdbKey::new(vlan(10), mac(2))).unwrap();
+        assert_eq!(static_entry.kind, EntryKind::Static);
+        assert!(static_entry.expires_at.is_none());
+        // The generic dispatcher picks v2 from the header.
+        let dispatched = ForwardingDatabase::restore(&snapshot, 110, 0).unwrap();
+        assert_eq!(dispatched.policy_revision(), 4);
+    }
+
+    #[test]
+    fn v2_charges_downtime_against_dynamic_ttl_and_hold_but_not_static() {
+        let policy = LearningPolicy {
+            aging_ticks: 40,
+            move_limit: 2,
+            revision: 3,
+            ..LearningPolicy::default()
+        };
+        let mut db = ForwardingDatabase::new(policy).unwrap();
+        db.learn(vlan(10), mac(1), port(1), 100, 1).unwrap();
+        db.learn(vlan(10), mac(1), port(2), 101, 1).unwrap();
+        let receipt = db.learn(vlan(10), mac(1), port(1), 102, 1).unwrap();
+        assert_eq!(receipt.disposition, LearnDisposition::HeldDown);
+        db.install_static(FdbKey::new(vlan(10), mac(9)), port(9), 100, 1)
+            .unwrap();
+        let snapshot = db.snapshot_v2(105);
+        // At snapshot time the entry was last refreshed at tick 102 (the move
+        // that triggered hold-down): dynamic TTL = 40 - 3 = 37; hold remaining
+        // = 60 - 3 = 57. Ten ticks of downtime leave 27 and 47.
+        let restored = ForwardingDatabase::restore_v2(&snapshot, 1_000, 10).unwrap();
+        let dynamic = restored.get(FdbKey::new(vlan(10), mac(1))).unwrap();
+        assert_eq!(dynamic.expires_at, Some(1_027));
+        assert_eq!(dynamic.state, EntryState::HeldDown { until: 1_047 });
+        // Static entries ignore downtime entirely and never expire.
+        let static_entry = restored.get(FdbKey::new(vlan(10), mac(9))).unwrap();
+        assert_eq!(static_entry.kind, EntryKind::Static);
+        assert!(static_entry.expires_at.is_none());
+        assert_eq!(restored.policy_revision(), 3);
+    }
+
+    #[test]
+    fn v2_drops_dynamic_records_whole_lifetime_is_consumed() {
+        let mut db = ForwardingDatabase::new(LearningPolicy {
+            aging_ticks: 10,
+            ..LearningPolicy::default()
+        })
+        .unwrap();
+        db.learn(vlan(10), mac(1), port(1), 100, 1).unwrap();
+        let snapshot = db.snapshot_v2(105); // 5 ticks of TTL remain
+        let restored = ForwardingDatabase::restore_v2(&snapshot, 1_000, 5).unwrap();
+        assert!(restored.is_empty());
+        // Downtime larger than the remaining TTL saturates instead of underflowing.
+        let restored_more = ForwardingDatabase::restore_v2(&snapshot, 1_000, 99).unwrap();
+        assert!(restored_more.is_empty());
+    }
+
+    #[test]
+    fn v2_rejects_truncated_and_tampered_snapshots() {
+        let mut db = ForwardingDatabase::new(LearningPolicy::default()).unwrap();
+        db.learn(vlan(10), mac(1), port(1), 100, 1).unwrap();
+        let snapshot = db.snapshot_v2(105);
+        // A crash mid-write: footer missing entirely.
+        let truncated = snapshot.split("fiberslice-fdb-v2-end").next().unwrap();
+        assert!(ForwardingDatabase::restore_v2(truncated, 1_000, 0).is_err());
+        // A crash after the body but before the full footer.
+        let cut = snapshot.len() - 4;
+        assert!(ForwardingDatabase::restore_v2(&snapshot[..cut], 1_000, 0).is_err());
+        // Body tampering invalidates the checksum.
+        let tampered = snapshot.replace("port=1", "port=2");
+        assert!(ForwardingDatabase::restore_v2(&tampered, 1_000, 0).is_err());
+        // Footer count lying about the body.
+        let lying = snapshot.replace("entries=1", "entries=2");
+        assert!(ForwardingDatabase::restore_v2(&lying, 1_000, 0).is_err());
+    }
+
+    #[test]
+    fn v1_samples_still_restore_through_dispatcher_with_implicit_policy_revision() {
+        let mut db = ForwardingDatabase::new(LearningPolicy {
+            aging_ticks: 20,
+            revision: 9,
+            ..LearningPolicy::default()
+        })
+        .unwrap();
+        db.learn(vlan(10), mac(1), port(1), 100, 7).unwrap();
+        let snapshot = db.snapshot_v1(105);
+        let restored = ForwardingDatabase::restore(&snapshot, 1_000, 10).unwrap();
+        assert_eq!(restored.policy_revision(), LearningPolicy::V1_REVISION);
+        assert!(matches!(
+            restored.lookup(vlan(10), mac(1), 1_004),
+            LookupDisposition::Hit(_)
+        ));
+        assert!(matches!(
+            restored.lookup(vlan(10), mac(1), 1_005),
+            LookupDisposition::Expired(_)
+        ));
+    }
+
+    #[test]
+    fn replace_policy_enforces_monotonic_revision_and_bumps_fdb_revision() {
+        let mut db = ForwardingDatabase::new(LearningPolicy::default()).unwrap();
+        db.learn(vlan(10), mac(1), port(1), 1, 1).unwrap();
+        let before = db.revision();
+        let newer = LearningPolicy {
+            aging_ticks: 99,
+            revision: 2,
+            ..LearningPolicy::default()
+        };
+        let next_revision = db.replace_policy(newer).unwrap();
+        assert_eq!(db.policy_revision(), 2);
+        assert_eq!(db.policy().aging_ticks, 99);
+        assert!(next_revision > before);
+        let same = LearningPolicy {
+            revision: 2,
+            ..LearningPolicy::default()
+        };
+        assert!(matches!(
+            db.replace_policy(same),
+            Err(FdbError::StalePolicyRevision {
+                current: 2,
+                offered: 2
+            })
+        ));
+        let zero = LearningPolicy {
+            revision: 0,
+            ..LearningPolicy::default()
+        };
+        assert!(matches!(
+            db.replace_policy(zero),
+            Err(FdbError::InvalidPolicy(_))
+        ));
+    }
+
+    #[test]
+    fn crc32_matches_known_check_vector() {
+        // CRC-32/IEEE of "123456789" is the standard 0xCBF43926 check value.
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn static_entries_survive_any_downtime_and_empty_fdb_round_trips() {
+        let mut db = ForwardingDatabase::new(LearningPolicy::default()).unwrap();
+        db.install_static(FdbKey::new(vlan(10), mac(9)), port(9), 50, 2)
+            .unwrap();
+        let snapshot = db.snapshot_v2(60);
+        let restored = ForwardingDatabase::restore_v2(&snapshot, 9_999, 9_000).unwrap();
+        let entry = restored.get(FdbKey::new(vlan(10), mac(9))).unwrap();
+        assert_eq!(entry.kind, EntryKind::Static);
+        assert!(entry.expires_at.is_none());
+        assert_eq!(entry.state, EntryState::Active);
+
+        // An empty database still carries a valid header + footer.
+        let empty = ForwardingDatabase::new(LearningPolicy::default()).unwrap();
+        let empty_snapshot = empty.snapshot_v2(7);
+        let restored_empty = ForwardingDatabase::restore_v2(&empty_snapshot, 100, 5).unwrap();
+        assert!(restored_empty.is_empty());
+        // And its v1 text migrates to an equally valid v2 text.
+        let empty_v1 = empty.snapshot_v1(7);
+        let migrated = migrate_text_v1_to_v2(&empty_v1).unwrap();
+        let restored_migrated = ForwardingDatabase::restore_v2(&migrated, 100, 5).unwrap();
+        assert!(restored_migrated.is_empty());
+        assert_eq!(restored_migrated.policy_revision(), 1);
+        // Migrating v2 text is an identity no-op.
+        assert_eq!(
+            migrate_text_v1_to_v2(&empty_snapshot).unwrap(),
+            empty_snapshot
+        );
     }
 }

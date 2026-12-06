@@ -19,6 +19,10 @@ use crate::topology::{
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BridgeConfig {
@@ -251,16 +255,7 @@ impl Bridge {
             self.planner.next_decision_id().saturating_sub(1),
             self.config.pad_to_minimum as u8
         );
-        out.push_str("[ports]\n");
-        out.push_str(&format!("generation={}\n", self.ports.generation()));
-        for (_, p) in self.ports.iter() {
-            let isolation = p
-                .isolation_group
-                .as_deref()
-                .map(escape)
-                .unwrap_or_else(|| "-".into());
-            match &p.mode{PortMode::Access{vlan}=>out.push_str(&format!("port id={} name={} revision={} up={} mode=access vlan={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,vlan,isolation,p.mirror_ingress as u8,p.mirror_egress as u8)),PortMode::Trunk{allowed,native}=>{let allowed=allowed.iter().map(|v|v.to_string()).collect::<Vec<_>>().join(",");let native=native.map(|v|v.to_string()).unwrap_or_else(||"-".into());out.push_str(&format!("port id={} name={} revision={} up={} mode=trunk allowed={} native={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,allowed,native,isolation,p.mirror_ingress as u8,p.mirror_egress as u8));}}
-        }
+        self.write_ports_section(&mut out);
         out.push_str("[fdb]\n");
         out.push_str(&self.fdb.snapshot_v1(self.tick));
         out.push_str("[topology]\n");
@@ -271,17 +266,104 @@ impl Bridge {
         out
     }
 
+    /// v2 bridge snapshot. The outer wrapper carries the v2 token; the FDB
+    /// section is the v2 format (policy revision, per-entry revision,
+    /// integrity footer). Port, topology and capture sections keep their v1
+    /// field language because those authorities already persist every
+    /// revision they own.
+    pub fn snapshot_v2(&self) -> String {
+        let mut out = format!(
+            "fiberslice-bridge-v2 tick={} decision={} pad={}\n",
+            self.tick,
+            self.planner.next_decision_id().saturating_sub(1),
+            self.config.pad_to_minimum as u8
+        );
+        self.write_ports_section(&mut out);
+        out.push_str("[fdb]\n");
+        out.push_str(&self.fdb.snapshot_v2(self.tick));
+        out.push_str("[topology]\n");
+        out.push_str(&self.topology.snapshot_v1());
+        out.push_str("[capture]\n");
+        out.push_str(&self.capture.snapshot_cursor_v1());
+        out.push_str("[end]\n");
+        out
+    }
+
+    fn write_ports_section(&self, out: &mut String) {
+        out.push_str("[ports]\n");
+        out.push_str(&format!("generation={}\n", self.ports.generation()));
+        for (_, p) in self.ports.iter() {
+            let isolation = p
+                .isolation_group
+                .as_deref()
+                .map(escape)
+                .unwrap_or_else(|| "-".into());
+            match &p.mode{PortMode::Access{vlan}=>out.push_str(&format!("port id={} name={} revision={} up={} mode=access vlan={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,vlan,isolation,p.mirror_ingress as u8,p.mirror_egress as u8)),PortMode::Trunk{allowed,native}=>{let allowed=allowed.iter().map(|v|v.to_string()).collect::<Vec<_>>().join(",");let native=native.map(|v|v.to_string()).unwrap_or_else(||"-".into());out.push_str(&format!("port id={} name={} revision={} up={} mode=trunk allowed={} native={} isolation={} mirror_in={} mirror_out={}\n",p.id,escape(&p.name),p.revision,p.admin_up as u8,allowed,native,isolation,p.mirror_ingress as u8,p.mirror_egress as u8));}}
+        }
+    }
+
+    /// Read either snapshot generation, dispatching on the header token.
+    /// Known downtime is charged against dynamic FDB lifetime and hold-down
+    /// remaining time; static entries are unaffected.
+    pub fn restore(
+        config: BridgeConfig,
+        snapshot: &str,
+        restored_now: u64,
+        downtime: u64,
+    ) -> Result<Self, BridgeError> {
+        let header = snapshot
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .ok_or_else(|| BridgeError::InvalidSnapshot("empty snapshot".into()))?;
+        if header.starts_with("fiberslice-bridge-v2") {
+            Self::restore_v2(config, snapshot, restored_now, downtime)
+        } else {
+            Self::restore_v1(config, snapshot, restored_now, downtime)
+        }
+    }
+
     pub fn restore_v1(
         config: BridgeConfig,
         snapshot: &str,
         restored_now: u64,
         downtime: u64,
     ) -> Result<Self, BridgeError> {
+        Self::restore_inner(
+            config,
+            snapshot,
+            restored_now,
+            downtime,
+            "fiberslice-bridge-v1",
+        )
+    }
+
+    pub fn restore_v2(
+        config: BridgeConfig,
+        snapshot: &str,
+        restored_now: u64,
+        downtime: u64,
+    ) -> Result<Self, BridgeError> {
+        Self::restore_inner(
+            config,
+            snapshot,
+            restored_now,
+            downtime,
+            "fiberslice-bridge-v2",
+        )
+    }
+
+    fn restore_inner(
+        config: BridgeConfig,
+        snapshot: &str,
+        restored_now: u64,
+        downtime: u64,
+        header_token: &str,
+    ) -> Result<Self, BridgeError> {
         let sections = split_sections(snapshot)?;
         let header = sections
             .get("header")
             .ok_or_else(|| BridgeError::InvalidSnapshot("missing header".into()))?;
-        let fields = parse_header(header.trim(), "fiberslice-bridge-v1")?;
+        let fields = parse_header(header.trim(), header_token)?;
         let old_tick: num::U64 = num::U64::parse(req(&fields, "tick")?)?;
         let decision: num::U64 = num::U64::parse(req(&fields, "decision")?)?;
         let mut bridge = Self::new(config.clone())?;
@@ -294,8 +376,10 @@ impl Bridge {
         let fdb = sections
             .get("fdb")
             .ok_or_else(|| BridgeError::InvalidSnapshot("missing fdb".into()))?;
+        // The FDB reader chooses v1 or v2 from its own header, and enforces
+        // the v2 integrity footer (rejecting half-written snapshots).
         bridge.fdb =
-            ForwardingDatabase::restore_v1(fdb, bridge.tick, downtime).map_err(BridgeError::Fdb)?;
+            ForwardingDatabase::restore(fdb, bridge.tick, downtime).map_err(BridgeError::Fdb)?;
         let topology = sections
             .get("topology")
             .ok_or_else(|| BridgeError::InvalidSnapshot("missing topology".into()))?;
@@ -309,6 +393,109 @@ impl Bridge {
             .map_err(BridgeError::Capture)?;
         Ok(bridge)
     }
+
+    /// Convert a v1 bridge snapshot's text into v2 without materializing it.
+    /// A v2 snapshot passes through unchanged, so re-running a migration after
+    /// a crash is a safe no-op. Downtime is a restore-time concern and is not
+    /// baked into the file.
+    pub fn migrate_snapshot_text(snapshot: &str) -> Result<String, BridgeError> {
+        let header = snapshot
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .ok_or_else(|| BridgeError::InvalidSnapshot("empty snapshot".into()))?;
+        if header.starts_with("fiberslice-bridge-v2") {
+            return Ok(snapshot.to_owned());
+        }
+        if !header.starts_with("fiberslice-bridge-v1") {
+            return Err(BridgeError::InvalidSnapshot(format!(
+                "unrecognized snapshot header: {}",
+                header.split_whitespace().next().unwrap_or("")
+            )));
+        }
+        let fdb_start = snapshot
+            .find("[fdb]")
+            .ok_or_else(|| BridgeError::InvalidSnapshot("missing [fdb] section".into()))?;
+        let topology_start = snapshot
+            .find("[topology]")
+            .ok_or_else(|| BridgeError::InvalidSnapshot("missing [topology] section".into()))?;
+        // Everything before the FDB section, with only the wrapper token bumped.
+        let prefix =
+            snapshot[..fdb_start].replacen("fiberslice-bridge-v1", "fiberslice-bridge-v2", 1);
+        let fdb_body =
+            snapshot[fdb_start + "[fdb]\n".len()..topology_start].trim_start_matches('\n');
+        let migrated_fdb = crate::fdb::migrate_text_v1_to_v2(fdb_body).map_err(BridgeError::Fdb)?;
+        // Everything from [topology] onward (topology, capture, [end]) is unchanged.
+        let suffix = &snapshot[topology_start..];
+        Ok(format!("{prefix}[fdb]\n{migrated_fdb}{suffix}"))
+    }
+
+    /// Convert the file at `path` to v2 atomically. The complete v2 text is
+    /// written to a temporary file in the same directory, flushed and synced,
+    /// then renamed over the original. An interruption therefore leaves only
+    /// a still-readable v1 original (rename never ran) or a complete v2
+    /// (rename ran); a partial temp file is never visible at `path`.
+    pub fn migrate_snapshot_file(path: impl AsRef<Path>) -> Result<MigrationOutcome, BridgeError> {
+        let path = path.as_ref();
+        let original = fs::read_to_string(path).map_err(|e| BridgeError::Io(e.to_string()))?;
+        let header = original
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .ok_or_else(|| BridgeError::InvalidSnapshot("empty snapshot".into()))?;
+        if header.starts_with("fiberslice-bridge-v2") {
+            return Ok(MigrationOutcome::AlreadyV2);
+        }
+        let migrated = Self::migrate_snapshot_text(&original)?;
+        atomic_write(path, &migrated)?;
+        Ok(MigrationOutcome::Migrated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationOutcome {
+    Migrated,
+    AlreadyV2,
+}
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Write `contents` to `path` via a same-directory temp file and an atomic
+/// rename, syncing both the file and its directory first. On any error the
+/// original path is left untouched and the temp file is removed.
+fn atomic_write(path: &Path, contents: &str) -> Result<(), BridgeError> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| BridgeError::Io(format!("path has no file name: {}", path.display())))?;
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(
+        ".{}.migrate-v2.{}.{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        sequence
+    );
+    let temp_path = directory.join(temp_name);
+    let outcome = (|| -> Result<(), BridgeError> {
+        let mut file = File::create(&temp_path).map_err(|e| BridgeError::Io(e.to_string()))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| BridgeError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| BridgeError::Io(e.to_string()))?;
+        drop(file);
+        fs::rename(&temp_path, path).map_err(|e| BridgeError::Io(e.to_string()))?;
+        // Sync the directory so the rename itself survives a power loss.
+        if let Ok(dir) = File::open(&directory) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    outcome
 }
 
 fn restore_ports(bridge: &mut Bridge, value: &str) -> Result<(), BridgeError> {
@@ -455,7 +642,7 @@ impl Display for BridgeError {
             Self::Forward(e) => e.fmt(f),
             Self::Capture(e) => e.fmt(f),
             Self::LearningBlocked(p) => write!(f, "learning is blocked on ingress port {p}"),
-            Self::InvalidSnapshot(m) => write!(f, "invalid bridge v1 snapshot: {m}"),
+            Self::InvalidSnapshot(m) => write!(f, "invalid bridge snapshot: {m}"),
             Self::Scenario(m) => write!(f, "scenario failed: {m}"),
             Self::Io(m) => write!(f, "I/O failed: {m}"),
         }
@@ -570,5 +757,190 @@ mod tests {
         let restored = Bridge::restore_v1(BridgeConfig::default(), &snapshot, 100, 5).unwrap();
         assert_eq!(restored.ports().len(), 3);
         assert_eq!(restored.fdb().len(), 1);
+    }
+
+    #[test]
+    fn v1_snapshot_keeps_v1_fdb_section_and_v2_uses_v2_section() {
+        let mut b = bridge();
+        let bytes = EthernetFrame::new(MacAddr::BROADCAST, mac(1), None, 0x800, vec![1])
+            .unwrap()
+            .encode(false)
+            .unwrap();
+        b.process(p(1), &bytes).unwrap();
+        let v1 = b.snapshot_v1();
+        assert!(v1.starts_with("fiberslice-bridge-v1 "));
+        assert!(v1.contains("\nfiberslice-fdb-v1 "));
+        assert!(!v1.contains("fiberslice-fdb-v2"));
+        assert!(!v1.contains("policy_revision"));
+        let v2 = b.snapshot_v2();
+        assert!(v2.starts_with("fiberslice-bridge-v2 "));
+        assert!(v2.contains("\nfiberslice-fdb-v2 "));
+        assert!(v2.contains("fiberslice-fdb-v2-end "));
+    }
+
+    #[test]
+    fn v2_snapshot_round_trips_through_dispatching_restore() {
+        let mut b = bridge();
+        let bytes = EthernetFrame::new(MacAddr::BROADCAST, mac(1), None, 0x800, vec![1])
+            .unwrap()
+            .encode(false)
+            .unwrap();
+        b.process(p(1), &bytes).unwrap();
+        let snapshot = b.snapshot_v2();
+        assert!(snapshot.starts_with("fiberslice-bridge-v2 "));
+        assert!(snapshot.contains("fiberslice-fdb-v2 "));
+        assert!(snapshot.contains("fiberslice-fdb-v2-end "));
+        let restored = Bridge::restore(BridgeConfig::default(), &snapshot, 100, 0).unwrap();
+        assert_eq!(restored.ports().len(), 3);
+        assert_eq!(restored.fdb().len(), 1);
+        assert_eq!(restored.fdb().policy_revision(), 1);
+        assert_eq!(restored.tick(), 100);
+    }
+
+    #[test]
+    fn migrated_v1_file_restores_identically_to_direct_v1_restore() {
+        let mut b = bridge();
+        let bytes = EthernetFrame::new(MacAddr::BROADCAST, mac(1), None, 0x800, vec![1])
+            .unwrap()
+            .encode(false)
+            .unwrap();
+        b.process(p(1), &bytes).unwrap();
+        let v1 = b.snapshot_v1();
+        let v2 = Bridge::migrate_snapshot_text(&v1).unwrap();
+        assert!(v2.starts_with("fiberslice-bridge-v2 "));
+        // Migrating twice is a stable no-op.
+        assert_eq!(Bridge::migrate_snapshot_text(&v2).unwrap(), v2);
+        let from_v1 = Bridge::restore_v1(BridgeConfig::default(), &v1, 1_000, 7).unwrap();
+        let from_v2 = Bridge::restore(BridgeConfig::default(), &v2, 1_000, 7).unwrap();
+        assert_eq!(from_v1.tick(), from_v2.tick());
+        assert_eq!(from_v1.fdb().len(), from_v2.fdb().len());
+        let key = crate::fdb::FdbKey::new(v(10), mac(1));
+        let a = from_v1.fdb().get(key).unwrap();
+        let c = from_v2.fdb().get(key).unwrap();
+        assert_eq!(a.expires_at, c.expires_at);
+        assert_eq!(a.state, c.state);
+        assert_eq!(a.port, c.port);
+        assert_eq!(a.kind, c.kind);
+        assert_eq!(a.topology_epoch, c.topology_epoch);
+        assert_eq!(from_v1.ports().generation(), from_v2.ports().generation());
+        assert_eq!(
+            from_v1.topology().applied_epoch(),
+            from_v2.topology().applied_epoch()
+        );
+        assert_eq!(from_v1.capture().sequence(), from_v2.capture().sequence());
+    }
+
+    #[test]
+    fn migration_preserves_static_entries_while_dynamic_absorbs_downtime() {
+        let mut b = bridge();
+        b.fdb
+            .install_static(crate::fdb::FdbKey::new(v(10), mac(8)), p(2), 1, 1)
+            .unwrap();
+        let bytes = EthernetFrame::new(MacAddr::BROADCAST, mac(1), None, 0x800, vec![1])
+            .unwrap()
+            .encode(false)
+            .unwrap();
+        b.process(p(1), &bytes).unwrap();
+        let v2 = Bridge::migrate_snapshot_text(&b.snapshot_v1()).unwrap();
+        let restored = Bridge::restore(BridgeConfig::default(), &v2, 500, 30).unwrap();
+        let static_entry = restored
+            .fdb()
+            .get(crate::fdb::FdbKey::new(v(10), mac(8)))
+            .unwrap();
+        assert_eq!(static_entry.kind, crate::fdb::EntryKind::Static);
+        assert!(static_entry.expires_at.is_none());
+        let dynamic = restored
+            .fdb()
+            .get(crate::fdb::FdbKey::new(v(10), mac(1)))
+            .unwrap();
+        assert_eq!(dynamic.kind, crate::fdb::EntryKind::Dynamic);
+        assert!(dynamic.expires_at.is_some());
+    }
+
+    #[test]
+    fn file_migration_is_atomic_and_leaves_no_half_state() {
+        let dir =
+            std::env::temp_dir().join(format!("fiberslice-migrate-{}-file", std::process::id(),));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot.txt");
+        let mut b = bridge();
+        let bytes = EthernetFrame::new(MacAddr::BROADCAST, mac(1), None, 0x800, vec![1])
+            .unwrap()
+            .encode(false)
+            .unwrap();
+        b.process(p(1), &bytes).unwrap();
+        let v1 = b.snapshot_v1();
+        fs::write(&path, &v1).unwrap();
+
+        let outcome = Bridge::migrate_snapshot_file(&path).unwrap();
+        assert_eq!(outcome, MigrationOutcome::Migrated);
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(migrated.starts_with("fiberslice-bridge-v2 "));
+        // The migrated file restores cleanly, including downtime handling.
+        let restored = Bridge::restore(BridgeConfig::default(), &migrated, 700, 4).unwrap();
+        assert_eq!(restored.fdb().len(), 1);
+        // No temp files are left behind after a successful migration.
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("migrate-v2"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        // Re-running on v2 is an idempotent no-op and leaves the file intact.
+        let again = Bridge::migrate_snapshot_file(&path).unwrap();
+        assert_eq!(again, MigrationOutcome::AlreadyV2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), migrated);
+
+        // A simulated crash: a truncated temp file beside an untouched v1
+        // original must not be mistaken for a successful migration.
+        let v1_path = dir.join("redo.txt");
+        fs::write(&v1_path, &v1).unwrap();
+        let temp = dir.join(".redo.txt.migrate-v2.simulated");
+        fs::write(&temp, &migrated[..migrated.len() / 2]).unwrap();
+        assert!(Bridge::restore(
+            BridgeConfig::default(),
+            &fs::read_to_string(&temp).unwrap(),
+            1,
+            0
+        )
+        .is_err());
+        // The original v1 remains fully readable.
+        let still_v1 = Bridge::restore_v1(
+            BridgeConfig::default(),
+            &fs::read_to_string(&v1_path).unwrap(),
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(still_v1.fdb().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_original_and_cleans_temp() {
+        let dir =
+            std::env::temp_dir().join(format!("fiberslice-atomic-{}-write", std::process::id(),));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("snapshot.txt");
+        fs::write(&target, "fiberslice-bridge-v1 original").unwrap();
+        // Renaming onto a path inside a non-existent directory fails; the
+        // original must survive and no temp file may remain.
+        let bad = dir.join("missing-dir").join("snapshot.txt");
+        let result = atomic_write(&bad, "fiberslice-bridge-v2 replacement");
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "fiberslice-bridge-v1 original"
+        );
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("migrate-v2"))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
